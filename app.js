@@ -66,6 +66,12 @@
   const exportSrtBtn = document.getElementById('exportSrtBtn');
   const copyRecordsBtn = document.getElementById('copyRecordsBtn');
   const clearRecordsBtn = document.getElementById('clearRecordsBtn');
+  const selectAllRecordsCheckbox = document.getElementById('selectAllRecordsCheckbox');
+  const selectedRecordsCount = document.getElementById('selectedRecordsCount');
+  const mergeRecordsBtn = document.getElementById('mergeRecordsBtn');
+  const deleteSelectedRecordsBtn = document.getElementById('deleteSelectedRecordsBtn');
+  const undoRecordsBtn = document.getElementById('undoRecordsBtn');
+
   const importAllSpeechBtn = document.getElementById('importAllSpeechBtn');
   const exportSpeechSrtBtn = document.getElementById('exportSpeechSrtBtn');
   const selectAllSpeechCheckbox = document.getElementById('selectAllSpeechCheckbox');
@@ -86,6 +92,9 @@
   let playStartTime = null; // 재생 시작 시점(초)
   let activeSegmentPlayback = null; // { type: 'record'|'speech', id, start, end }
   let records = []; // { id, start, end, duration, note }
+  let selectedRecordIds = new Set();
+  let editingRecordId = null;
+  let recordsUndoStack = [];
   let speechSegments = []; // { id, start, end, duration }
   let selectedSpeechIds = new Set();
   let editingSpeechId = null;
@@ -187,6 +196,9 @@
 
     // Reset state for new video
     records = [];
+    selectedRecordIds.clear();
+    editingRecordId = null;
+    recordsUndoStack = [];
     speechSegments = [];
     selectedSpeechIds.clear();
     editingSpeechId = null;
@@ -496,6 +508,152 @@
     return rec;
   }
 
+  /* =========================================================
+   * Records Editing (Merge, Time Edit, Split, Delete, Undo)
+   * ========================================================= */
+  function pushRecordsUndo() {
+    recordsUndoStack.push({
+      records: records.map((r) => ({ ...r })),
+      nextRecordId
+    });
+    if (recordsUndoStack.length > 30) {
+      recordsUndoStack.shift();
+    }
+  }
+
+  function updateRecordsEditToolbar() {
+    const total = records.length;
+    const selectedCount = selectedRecordIds.size;
+
+    selectedRecordsCount.textContent = `선택 ${selectedCount}개`;
+    selectAllRecordsCheckbox.disabled = total === 0;
+    selectAllRecordsCheckbox.checked = total > 0 && selectedCount === total;
+    selectAllRecordsCheckbox.indeterminate = selectedCount > 0 && selectedCount < total;
+
+    mergeRecordsBtn.disabled = selectedCount < 2;
+    mergeRecordsBtn.textContent = selectedCount >= 2 ? `선택 합치기 (${selectedCount})` : '선택 합치기';
+    deleteSelectedRecordsBtn.disabled = selectedCount === 0;
+    undoRecordsBtn.disabled = recordsUndoStack.length === 0;
+  }
+
+  function mergeSelectedRecords() {
+    if (selectedRecordIds.size < 2) return;
+    pushRecordsUndo();
+
+    const selected = records.filter((r) => selectedRecordIds.has(r.id));
+    const minStart = Math.min(...selected.map((r) => r.start));
+    const maxEnd = Math.max(...selected.map((r) => r.end));
+    const mergedNote = selected
+      .slice()
+      .sort((a, b) => a.start - b.start)
+      .map((r) => (r.note || '').trim())
+      .filter(Boolean)
+      .join(' / ');
+
+    const firstIdx = records.findIndex((r) => selectedRecordIds.has(r.id));
+    const remaining = records.filter((r) => !selectedRecordIds.has(r.id));
+    const mergedRec = {
+      id: nextRecordId++,
+      start: Number(minStart.toFixed(3)),
+      end: Number(maxEnd.toFixed(3)),
+      duration: Number((maxEnd - minStart).toFixed(3)),
+      note: mergedNote
+    };
+
+    const insertAt = Math.max(0, Math.min(remaining.length, firstIdx));
+    remaining.splice(insertAt, 0, mergedRec);
+    records = remaining;
+
+    selectedRecordIds.clear();
+    editingRecordId = null;
+    renderRecords();
+    drawWaveform();
+    showToast(`${selected.length}개 기록 구간을 1개로 합쳤습니다.`);
+  }
+
+  function deleteSelectedRecords() {
+    if (selectedRecordIds.size === 0) return;
+    pushRecordsUndo();
+    const count = selectedRecordIds.size;
+    records = records.filter((r) => !selectedRecordIds.has(r.id));
+    selectedRecordIds.clear();
+    editingRecordId = null;
+    renderRecords();
+    drawWaveform();
+    showToast(`선택한 기록 ${count}개를 삭제했습니다.`);
+  }
+
+  function saveRecordTime(recId, newStart, newEnd) {
+    const maxDur = video.duration || analyzer.duration || Infinity;
+    if (!Number.isFinite(newStart) || !Number.isFinite(newEnd)) {
+      showToast('올바른 시간 형식으로 입력해 주세요. (예: 00:12.500 또는 12.5)');
+      return false;
+    }
+    const clampedStart = Math.max(0, Math.min(maxDur, newStart));
+    const clampedEnd = Math.max(0, Math.min(maxDur, newEnd));
+    if (clampedEnd <= clampedStart + 0.02) {
+      showToast('정지 시간은 시작 시간보다 커야 합니다.');
+      return false;
+    }
+
+    pushRecordsUndo();
+    const target = records.find((r) => r.id === recId);
+    if (!target) return false;
+
+    target.start = Number(clampedStart.toFixed(3));
+    target.end = Number(clampedEnd.toFixed(3));
+    target.duration = Number((target.end - target.start).toFixed(3));
+
+    editingRecordId = null;
+    renderRecords();
+    drawWaveform();
+    showToast('기록 구간 시간을 수정했습니다.');
+    return true;
+  }
+
+  function splitRecordAtPlayhead(recId) {
+    const idx = records.findIndex((r) => r.id === recId);
+    if (idx === -1) return;
+    const target = records[idx];
+    const cut = video.currentTime;
+    if (cut <= target.start + 0.05 || cut >= target.end - 0.05) {
+      showToast('현재 동영상 재생 위치를 이 기록 구간 안쪽으로 이동한 뒤 분할해 주세요.');
+      return;
+    }
+
+    pushRecordsUndo();
+    const origEnd = target.end;
+    const cutFixed = Number(cut.toFixed(3));
+    target.end = cutFixed;
+    target.duration = Number((target.end - target.start).toFixed(3));
+
+    const secondHalf = {
+      id: nextRecordId++,
+      start: cutFixed,
+      end: origEnd,
+      duration: Number((origEnd - cutFixed).toFixed(3)),
+      note: ''
+    };
+    records.splice(idx, 0, secondHalf);
+    editingRecordId = null;
+    selectedRecordIds.clear();
+    renderRecords();
+    drawWaveform();
+    showToast(`${formatTime(cutFixed)} 지점에서 기록을 2개로 분할했습니다.`);
+  }
+
+  function undoRecordsEdit() {
+    if (recordsUndoStack.length === 0) return;
+    const prev = recordsUndoStack.pop();
+    records = prev.records;
+    nextRecordId = prev.nextRecordId;
+    selectedRecordIds.clear();
+    editingRecordId = null;
+    renderRecords();
+    drawWaveform();
+    showToast('직전 기록 편집을 되돌렸습니다.');
+  }
+
   function renderRecords() {
     recordCountBadge.textContent = records.length;
     const totalSec = records.reduce((sum, r) => sum + r.duration, 0);
@@ -506,6 +664,7 @@
     exportSrtBtn.disabled = !hasItems;
     copyRecordsBtn.disabled = !hasItems;
     clearRecordsBtn.disabled = !hasItems;
+    updateRecordsEditToolbar();
 
     if (!hasItems) {
       recordList.innerHTML = `
@@ -519,11 +678,15 @@
     recordList.innerHTML = '';
     records.forEach((rec) => {
       const isPlayingThis = activeSegmentPlayback && activeSegmentPlayback.type === 'record' && activeSegmentPlayback.id === rec.id;
+      const isSelected = selectedRecordIds.has(rec.id);
+      const isEditing = editingRecordId === rec.id;
+
       const item = document.createElement('div');
-      item.className = `segment-item record-item${isPlayingThis ? ' active-playing' : ''}`;
+      item.className = `segment-item record-item${isPlayingThis ? ' active-playing' : ''}${isSelected ? ' selected' : ''}`;
 
       item.innerHTML = `
         <div class="segment-top">
+          <input type="checkbox" class="seg-select-checkbox" ${isSelected ? 'checked' : ''} title="합치기/삭제할 기록 선택" />
           <span class="segment-index mono">#${rec.id}</span>
           <div class="segment-range mono">
             <span>${formatTime(rec.start)}</span>
@@ -535,9 +698,22 @@
         <div class="segment-bottom">
           <input type="text" class="segment-note" placeholder="대사 또는 메모 입력..." value="${escapeAttr(rec.note)}" />
           <button class="icon-btn play" title="이 구간만 재생">${isPlayingThis ? '⏸ 정지' : '▶ 재생'}</button>
+          <button class="icon-btn edit" title="시작·정지 시간 수정">${isEditing ? '닫기' : '✎ 수정'}</button>
           <button class="icon-btn delete" title="삭제">삭제</button>
         </div>
       `;
+
+      const checkbox = item.querySelector('.seg-select-checkbox');
+      checkbox.addEventListener('change', (e) => {
+        if (e.target.checked) {
+          selectedRecordIds.add(rec.id);
+        } else {
+          selectedRecordIds.delete(rec.id);
+        }
+        item.classList.toggle('selected', e.target.checked);
+        updateRecordsEditToolbar();
+        drawWaveform();
+      });
 
       const noteInput = item.querySelector('.segment-note');
       noteInput.addEventListener('input', (e) => {
@@ -550,11 +726,113 @@
         playSegment('record', rec.id, rec.start, rec.end);
       });
 
+      item.querySelector('.icon-btn.edit').addEventListener('click', () => {
+        editingRecordId = isEditing ? null : rec.id;
+        renderRecords();
+      });
+
       item.querySelector('.icon-btn.delete').addEventListener('click', () => {
+        pushRecordsUndo();
         records = records.filter((r) => r.id !== rec.id);
+        selectedRecordIds.delete(rec.id);
+        if (editingRecordId === rec.id) editingRecordId = null;
         renderRecords();
         drawWaveform();
       });
+
+      if (isEditing) {
+        const editor = document.createElement('div');
+        editor.className = 'segment-editor';
+        editor.innerHTML = `
+          <div class="editor-row">
+            <label>시작</label>
+            <input type="text" class="time-input mono edit-start" value="${formatTime(rec.start)}" />
+            <button type="button" class="nudge-btn" data-field="start" data-delta="-0.1">-0.1s</button>
+            <button type="button" class="nudge-btn" data-field="start" data-delta="0.1">+0.1s</button>
+            <button type="button" class="nudge-btn set-now" data-field="start" title="현재 동영상 재생 위치로 설정">현재 위치</button>
+          </div>
+          <div class="editor-row">
+            <label>정지</label>
+            <input type="text" class="time-input mono edit-end" value="${formatTime(rec.end)}" />
+            <button type="button" class="nudge-btn" data-field="end" data-delta="-0.1">-0.1s</button>
+            <button type="button" class="nudge-btn" data-field="end" data-delta="0.1">+0.1s</button>
+            <button type="button" class="nudge-btn set-now" data-field="end" title="현재 동영상 재생 위치로 설정">현재 위치</button>
+          </div>
+          <div class="editor-footer">
+            <span class="editor-preview mono">길이: ${formatSec(rec.duration)}</span>
+            <div class="editor-footer-actions">
+              <button type="button" class="mini-btn split-btn" title="현재 재생 위치에서 기록을 2개로 분할">현재 위치로 분할</button>
+              <button type="button" class="mini-btn cancel-btn">취소</button>
+              <button type="button" class="mini-btn accent save-btn">저장</button>
+            </div>
+          </div>
+        `;
+
+        const startInput = editor.querySelector('.edit-start');
+        const endInput = editor.querySelector('.edit-end');
+        const previewEl = editor.querySelector('.editor-preview');
+
+        const updatePreview = () => {
+          const s = parseTimeInput(startInput.value);
+          const e = parseTimeInput(endInput.value);
+          if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+            previewEl.textContent = `길이: ${formatSec(e - s)}`;
+            previewEl.style.color = '';
+          } else {
+            previewEl.textContent = '정지 시간이 시작보다 커야 합니다';
+            previewEl.style.color = 'var(--accent-red)';
+          }
+        };
+
+        [startInput, endInput].forEach((inp) => {
+          inp.addEventListener('input', updatePreview);
+          inp.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') {
+              saveRecordTime(rec.id, parseTimeInput(startInput.value), parseTimeInput(endInput.value));
+            } else if (e.key === 'Escape') {
+              editingRecordId = null;
+              renderRecords();
+            }
+          });
+        });
+
+        editor.querySelectorAll('.nudge-btn[data-delta]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const targetInp = btn.dataset.field === 'start' ? startInput : endInput;
+            const delta = Number(btn.dataset.delta);
+            const cur = parseTimeInput(targetInp.value);
+            if (!Number.isFinite(cur)) return;
+            const maxDur = video.duration || analyzer.duration || Infinity;
+            const next = Math.max(0, Math.min(maxDur, cur + delta));
+            targetInp.value = formatTime(next);
+            updatePreview();
+          });
+        });
+
+        editor.querySelectorAll('.set-now').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const targetInp = btn.dataset.field === 'start' ? startInput : endInput;
+            targetInp.value = formatTime(video.currentTime || 0);
+            updatePreview();
+          });
+        });
+
+        editor.querySelector('.split-btn').addEventListener('click', () => {
+          splitRecordAtPlayhead(rec.id);
+        });
+
+        editor.querySelector('.cancel-btn').addEventListener('click', () => {
+          editingRecordId = null;
+          renderRecords();
+        });
+
+        editor.querySelector('.save-btn').addEventListener('click', () => {
+          saveRecordTime(rec.id, parseTimeInput(startInput.value), parseTimeInput(endInput.value));
+        });
+
+        item.appendChild(editor);
+      }
 
       recordList.appendChild(item);
     });
@@ -965,15 +1243,16 @@
       }
     }
 
-    // 2. Recorded segments overlay (Green bottom bar + subtle tint)
+    // 2. Recorded segments overlay (Green bottom bar + subtle tint; brighter when selected)
     for (const rec of records) {
       const x1 = (rec.start / duration) * width;
       const x2 = (rec.end / duration) * width;
       const w = Math.max(2, x2 - x1);
-      ctx.fillStyle = 'rgba(52, 211, 153, 0.16)';
+      const isSelected = selectedRecordIds.has(rec.id);
+      ctx.fillStyle = isSelected ? 'rgba(52, 211, 153, 0.36)' : 'rgba(52, 211, 153, 0.16)';
       ctx.fillRect(x1, 0, w, height);
       ctx.fillStyle = '#34d399';
-      ctx.fillRect(x1, height - 5, w, 5);
+      ctx.fillRect(x1, height - (isSelected ? 7 : 5), w, isSelected ? 7 : 5);
     }
 
     // 3. Active live recording range (Amber tint while playing)
@@ -1100,7 +1379,10 @@
 
   clearRecordsBtn.addEventListener('click', () => {
     if (records.length === 0) return;
+    pushRecordsUndo();
     records = [];
+    selectedRecordIds.clear();
+    editingRecordId = null;
     nextRecordId = 1;
     renderRecords();
     drawWaveform();
@@ -1188,6 +1470,21 @@
 
   tabRecords.addEventListener('click', () => switchTab('records'));
   tabSpeech.addEventListener('click', () => switchTab('speech'));
+
+  // Records Edit Toolbar Listeners
+  selectAllRecordsCheckbox.addEventListener('change', (e) => {
+    if (e.target.checked) {
+      records.forEach((r) => selectedRecordIds.add(r.id));
+    } else {
+      selectedRecordIds.clear();
+    }
+    renderRecords();
+    drawWaveform();
+  });
+
+  mergeRecordsBtn.addEventListener('click', mergeSelectedRecords);
+  deleteSelectedRecordsBtn.addEventListener('click', deleteSelectedRecords);
+  undoRecordsBtn.addEventListener('click', undoRecordsEdit);
 
   // Speech Edit Toolbar Listeners
   selectAllSpeechCheckbox.addEventListener('change', (e) => {

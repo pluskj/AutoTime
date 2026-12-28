@@ -202,6 +202,20 @@
               </div>
             </div>
 
+            <div class="speech-edit-bar" id="recordsEditBar">
+              <div class="speech-edit-left">
+                <label class="select-all-label" title="기록 구간 전체 선택 / 해제">
+                  <input type="checkbox" id="selectAllRecordsCheckbox" disabled />
+                  <span id="selectedRecordsCount">선택 0개</span>
+                </label>
+              </div>
+              <div class="speech-edit-actions">
+                <button id="mergeRecordsBtn" class="mini-btn accent" disabled title="선택한 2개 이상의 기록 구간을 하나로 합칩니다">선택 합치기</button>
+                <button id="deleteSelectedRecordsBtn" class="mini-btn danger" disabled title="선택한 기록 구간을 삭제합니다">선택 삭제</button>
+                <button id="undoRecordsBtn" class="mini-btn" disabled title="직전 기록 편집을 되돌립니다">되돌리기</button>
+              </div>
+            </div>
+
             <div class="segment-list" id="recordList">
               <div class="list-empty">
                 아직 기록된 구간이 없습니다.<br />

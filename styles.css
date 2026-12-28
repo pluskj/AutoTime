@@ -968,6 +968,16 @@ kbd {
   background: rgba(56, 189, 248, 0.12);
 }
 
+.segment-item.record-item.selected {
+  border-color: var(--accent-green);
+  background: rgba(52, 211, 153, 0.12);
+}
+
+.record-item .seg-select-checkbox,
+#selectAllRecordsCheckbox {
+  accent-color: var(--accent-green);
+}
+
 /* Inline Time Editor */
 .segment-editor {
   margin-top: 4px;
