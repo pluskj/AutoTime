@@ -68,6 +68,11 @@
   const clearRecordsBtn = document.getElementById('clearRecordsBtn');
   const importAllSpeechBtn = document.getElementById('importAllSpeechBtn');
   const exportSpeechSrtBtn = document.getElementById('exportSpeechSrtBtn');
+  const selectAllSpeechCheckbox = document.getElementById('selectAllSpeechCheckbox');
+  const selectedSpeechCount = document.getElementById('selectedSpeechCount');
+  const mergeSpeechBtn = document.getElementById('mergeSpeechBtn');
+  const deleteSelectedSpeechBtn = document.getElementById('deleteSelectedSpeechBtn');
+  const undoSpeechBtn = document.getElementById('undoSpeechBtn');
 
   const toastEl = document.getElementById('toast');
 
@@ -82,6 +87,9 @@
   let activeSegmentPlayback = null; // { type: 'record'|'speech', id, start, end }
   let records = []; // { id, start, end, duration, note }
   let speechSegments = []; // { id, start, end, duration }
+  let selectedSpeechIds = new Set();
+  let editingSpeechId = null;
+  let speechUndoStack = [];
   let nextRecordId = 1;
   let rafId = null;
   let toastTimer = null;
@@ -125,6 +133,34 @@
     return `${sec.toFixed(2)}초`;
   }
 
+  /**
+   * "HH:MM:SS.mmm", "MM:SS.mmm", "SS.mmm" 또는 숫자(초) 문자열을 초(number)로 변환
+   */
+  function parseTimeInput(raw) {
+    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+    const str = String(raw || '').trim().replace(',', '.').replace(/초$/, '');
+    if (!str) return NaN;
+    if (/^\d+(\.\d+)?$/.test(str)) {
+      return parseFloat(str);
+    }
+    const parts = str.split(':');
+    if (parts.length === 2) {
+      const m = Number(parts[0]);
+      const s = Number(parts[1]);
+      if (Number.isFinite(m) && Number.isFinite(s) && m >= 0 && s >= 0) {
+        return m * 60 + s;
+      }
+    } else if (parts.length === 3) {
+      const h = Number(parts[0]);
+      const m = Number(parts[1]);
+      const s = Number(parts[2]);
+      if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s) && h >= 0 && m >= 0 && s >= 0) {
+        return h * 3600 + m * 60 + s;
+      }
+    }
+    return NaN;
+  }
+
   function showToast(msg) {
     toastEl.textContent = msg;
     toastEl.classList.remove('hidden');
@@ -152,6 +188,9 @@
     // Reset state for new video
     records = [];
     speechSegments = [];
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
+    speechUndoStack = [];
     nextRecordId = 1;
     playStartTime = null;
     activeSegmentPlayback = null;
@@ -199,6 +238,9 @@
 
   function recomputeSpeechSegments() {
     if (!analyzer.frameDb) return;
+    if (speechSegments.length > 0) {
+      pushSpeechUndo();
+    }
     const thresholdDb = Number(thresholdSlider.value);
     const minSpeechSec = Number(minSpeechSlider.value);
     const minSilenceSec = Number(minSilenceSlider.value);
@@ -208,6 +250,8 @@
       minSpeechSec,
       minSilenceSec
     });
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
 
     analysisStatus.textContent = `음성 분석 완료 · 대사 ${speechSegments.length}개 검출됨`;
     renderSpeechSegments();
@@ -516,6 +560,175 @@
     });
   }
 
+  /* =========================================================
+   * Speech Segment Editing (Merge, Time Edit, Split, Delete, Undo)
+   * ========================================================= */
+  function pushSpeechUndo() {
+    speechUndoStack.push(speechSegments.map((s) => ({ ...s })));
+    if (speechUndoStack.length > 30) {
+      speechUndoStack.shift();
+    }
+  }
+
+  function normalizeSpeechSegments() {
+    speechSegments.sort((a, b) => a.start - b.start || a.end - b.end);
+    speechSegments = speechSegments.map((s, idx) => {
+      const start = Number(Math.max(0, s.start).toFixed(3));
+      const end = Number(Math.max(start + 0.01, s.end).toFixed(3));
+      return {
+        id: idx + 1,
+        start,
+        end,
+        duration: Number((end - start).toFixed(3))
+      };
+    });
+  }
+
+  function updateSpeechEditToolbar() {
+    const total = speechSegments.length;
+    const selectedCount = selectedSpeechIds.size;
+
+    selectedSpeechCount.textContent = `선택 ${selectedCount}개`;
+    selectAllSpeechCheckbox.disabled = total === 0;
+    selectAllSpeechCheckbox.checked = total > 0 && selectedCount === total;
+    selectAllSpeechCheckbox.indeterminate = selectedCount > 0 && selectedCount < total;
+
+    mergeSpeechBtn.disabled = selectedCount < 2;
+    mergeSpeechBtn.textContent = selectedCount >= 2 ? `선택 합치기 (${selectedCount})` : '선택 합치기';
+    deleteSelectedSpeechBtn.disabled = selectedCount === 0;
+    undoSpeechBtn.disabled = speechUndoStack.length === 0;
+  }
+
+  function mergeSelectedSpeechSegments() {
+    if (selectedSpeechIds.size < 2) return;
+    pushSpeechUndo();
+
+    const selected = speechSegments.filter((s) => selectedSpeechIds.has(s.id));
+    const minStart = Math.min(...selected.map((s) => s.start));
+    const maxEnd = Math.max(...selected.map((s) => s.end));
+
+    // 선택된 구간들과 합쳐진 범위 안에 완전히 포함된 구간을 하나로 통합
+    const remaining = speechSegments.filter((s) => {
+      if (selectedSpeechIds.has(s.id)) return false;
+      if (s.start >= minStart && s.end <= maxEnd) return false;
+      return true;
+    });
+
+    remaining.push({
+      id: 0,
+      start: minStart,
+      end: maxEnd,
+      duration: maxEnd - minStart
+    });
+
+    speechSegments = remaining;
+    normalizeSpeechSegments();
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
+
+    analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
+    renderSpeechSegments();
+    drawWaveform();
+    showToast(`${selected.length}개 대사 구간을 1개로 합쳤습니다.`);
+  }
+
+  function deleteSelectedSpeechSegments() {
+    if (selectedSpeechIds.size === 0) return;
+    pushSpeechUndo();
+    const count = selectedSpeechIds.size;
+    speechSegments = speechSegments.filter((s) => !selectedSpeechIds.has(s.id));
+    normalizeSpeechSegments();
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
+
+    analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
+    renderSpeechSegments();
+    drawWaveform();
+    showToast(`선택한 대사 ${count}개를 삭제했습니다.`);
+  }
+
+  function deleteSingleSpeechSegment(segId) {
+    pushSpeechUndo();
+    speechSegments = speechSegments.filter((s) => s.id !== segId);
+    normalizeSpeechSegments();
+    selectedSpeechIds.delete(segId);
+    if (editingSpeechId === segId) editingSpeechId = null;
+
+    analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
+    renderSpeechSegments();
+    drawWaveform();
+  }
+
+  function saveSpeechSegmentTime(segId, newStart, newEnd) {
+    const maxDur = video.duration || analyzer.duration || Infinity;
+    if (!Number.isFinite(newStart) || !Number.isFinite(newEnd)) {
+      showToast('올바른 시간 형식으로 입력해 주세요. (예: 00:12.500 또는 12.5)');
+      return false;
+    }
+    const clampedStart = Math.max(0, Math.min(maxDur, newStart));
+    const clampedEnd = Math.max(0, Math.min(maxDur, newEnd));
+    if (clampedEnd <= clampedStart + 0.02) {
+      showToast('종료 시간은 시작 시간보다 커야 합니다.');
+      return false;
+    }
+
+    pushSpeechUndo();
+    const target = speechSegments.find((s) => s.id === segId);
+    if (!target) return false;
+
+    target.start = clampedStart;
+    target.end = clampedEnd;
+    normalizeSpeechSegments();
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
+
+    analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
+    renderSpeechSegments();
+    drawWaveform();
+    showToast('대사 구간 시간을 수정했습니다.');
+    return true;
+  }
+
+  function splitSpeechSegmentAtPlayhead(segId) {
+    const target = speechSegments.find((s) => s.id === segId);
+    if (!target) return;
+    const cut = video.currentTime;
+    if (cut <= target.start + 0.05 || cut >= target.end - 0.05) {
+      showToast('현재 동영상 재생 위치를 이 대사 구간 안쪽으로 이동한 뒤 분할해 주세요.');
+      return;
+    }
+
+    pushSpeechUndo();
+    const origEnd = target.end;
+    target.end = cut;
+    speechSegments.push({
+      id: 0,
+      start: cut,
+      end: origEnd,
+      duration: origEnd - cut
+    });
+    normalizeSpeechSegments();
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
+
+    analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
+    renderSpeechSegments();
+    drawWaveform();
+    showToast(`${formatTime(cut)} 지점에서 대사를 2개로 분할했습니다.`);
+  }
+
+  function undoSpeechEdit() {
+    if (speechUndoStack.length === 0) return;
+    speechSegments = speechUndoStack.pop();
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
+
+    analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개`;
+    renderSpeechSegments();
+    drawWaveform();
+    showToast('직전 대사 편집을 되돌렸습니다.');
+  }
+
   function renderSpeechSegments() {
     speechCountBadge.textContent = speechSegments.length;
     const totalSpeech = speechSegments.reduce((sum, s) => sum + s.duration, 0);
@@ -524,6 +737,7 @@
     const hasItems = speechSegments.length > 0;
     importAllSpeechBtn.disabled = !hasItems;
     exportSpeechSrtBtn.disabled = !hasItems;
+    updateSpeechEditToolbar();
 
     if (!hasItems) {
       speechList.innerHTML = `
@@ -538,11 +752,15 @@
     speechList.innerHTML = '';
     speechSegments.forEach((seg) => {
       const isPlayingThis = activeSegmentPlayback && activeSegmentPlayback.type === 'speech' && activeSegmentPlayback.id === seg.id;
+      const isSelected = selectedSpeechIds.has(seg.id);
+      const isEditing = editingSpeechId === seg.id;
+
       const item = document.createElement('div');
-      item.className = `segment-item speech-item${isPlayingThis ? ' active-playing' : ''}`;
+      item.className = `segment-item speech-item${isPlayingThis ? ' active-playing' : ''}${isSelected ? ' selected' : ''}`;
 
       item.innerHTML = `
         <div class="segment-top">
+          <input type="checkbox" class="seg-select-checkbox" ${isSelected ? 'checked' : ''} title="합치기/삭제할 대사 선택" />
           <span class="segment-index mono">대사 ${seg.id}</span>
           <div class="segment-range mono">
             <span>${formatTime(seg.start)}</span>
@@ -553,19 +771,138 @@
         </div>
         <div class="segment-bottom">
           <span class="muted" style="font-size:11px; flex:1;">${seg.start.toFixed(2)}s ~ ${seg.end.toFixed(2)}s</span>
-          <button class="icon-btn play" title="이 대사 구간 재생">${isPlayingThis ? '⏸ 정지' : '▶ 구간 재생'}</button>
-          <button class="icon-btn copy-to-rec" title="재생·정지 기록 목록에 추가">+ 기록 추가</button>
+          <button class="icon-btn play" title="이 대사 구간 재생">${isPlayingThis ? '⏸ 정지' : '▶ 재생'}</button>
+          <button class="icon-btn edit" title="시작·종료 시간 수정">${isEditing ? '닫기' : '✎ 수정'}</button>
+          <button class="icon-btn copy-to-rec" title="재생·정지 기록 목록에 추가">+ 기록</button>
+          <button class="icon-btn delete" title="이 대사 구간 삭제">삭제</button>
         </div>
       `;
 
+      // Checkbox selection
+      const checkbox = item.querySelector('.seg-select-checkbox');
+      checkbox.addEventListener('change', (e) => {
+        if (e.target.checked) {
+          selectedSpeechIds.add(seg.id);
+        } else {
+          selectedSpeechIds.delete(seg.id);
+        }
+        item.classList.toggle('selected', e.target.checked);
+        updateSpeechEditToolbar();
+        drawWaveform();
+      });
+
       item.querySelector('.icon-btn.play').addEventListener('click', () => {
         playSegment('speech', seg.id, seg.start, seg.end);
+      });
+
+      item.querySelector('.icon-btn.edit').addEventListener('click', () => {
+        editingSpeechId = isEditing ? null : seg.id;
+        renderSpeechSegments();
       });
 
       item.querySelector('.icon-btn.copy-to-rec').addEventListener('click', () => {
         addRecord(seg.start, seg.end, `음성 분석 대사 #${seg.id}`);
         showToast(`대사 #${seg.id} 구간을 기록 목록에 추가했습니다.`);
       });
+
+      item.querySelector('.icon-btn.delete').addEventListener('click', () => {
+        deleteSingleSpeechSegment(seg.id);
+      });
+
+      // Inline Time Editor
+      if (isEditing) {
+        const editor = document.createElement('div');
+        editor.className = 'segment-editor';
+        editor.innerHTML = `
+          <div class="editor-row">
+            <label>시작</label>
+            <input type="text" class="time-input mono edit-start" value="${formatTime(seg.start)}" />
+            <button type="button" class="nudge-btn" data-field="start" data-delta="-0.1">-0.1s</button>
+            <button type="button" class="nudge-btn" data-field="start" data-delta="0.1">+0.1s</button>
+            <button type="button" class="nudge-btn set-now" data-field="start" title="현재 동영상 재생 위치로 설정">현재 위치</button>
+          </div>
+          <div class="editor-row">
+            <label>종료</label>
+            <input type="text" class="time-input mono edit-end" value="${formatTime(seg.end)}" />
+            <button type="button" class="nudge-btn" data-field="end" data-delta="-0.1">-0.1s</button>
+            <button type="button" class="nudge-btn" data-field="end" data-delta="0.1">+0.1s</button>
+            <button type="button" class="nudge-btn set-now" data-field="end" title="현재 동영상 재생 위치로 설정">현재 위치</button>
+          </div>
+          <div class="editor-footer">
+            <span class="editor-preview mono">길이: ${formatSec(seg.duration)}</span>
+            <div class="editor-footer-actions">
+              <button type="button" class="mini-btn split-btn" title="현재 재생 위치에서 대사를 2개로 분할">현재 위치로 분할</button>
+              <button type="button" class="mini-btn cancel-btn">취소</button>
+              <button type="button" class="mini-btn accent save-btn">저장</button>
+            </div>
+          </div>
+        `;
+
+        const startInput = editor.querySelector('.edit-start');
+        const endInput = editor.querySelector('.edit-end');
+        const previewEl = editor.querySelector('.editor-preview');
+
+        const updatePreview = () => {
+          const s = parseTimeInput(startInput.value);
+          const e = parseTimeInput(endInput.value);
+          if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+            previewEl.textContent = `길이: ${formatSec(e - s)}`;
+            previewEl.style.color = '';
+          } else {
+            previewEl.textContent = '종료 시간이 시작보다 커야 합니다';
+            previewEl.style.color = 'var(--accent-red)';
+          }
+        };
+
+        [startInput, endInput].forEach((inp) => {
+          inp.addEventListener('input', updatePreview);
+          inp.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') {
+              saveSpeechSegmentTime(seg.id, parseTimeInput(startInput.value), parseTimeInput(endInput.value));
+            } else if (e.key === 'Escape') {
+              editingSpeechId = null;
+              renderSpeechSegments();
+            }
+          });
+        });
+
+        editor.querySelectorAll('.nudge-btn[data-delta]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const targetInp = btn.dataset.field === 'start' ? startInput : endInput;
+            const delta = Number(btn.dataset.delta);
+            const cur = parseTimeInput(targetInp.value);
+            if (!Number.isFinite(cur)) return;
+            const maxDur = video.duration || analyzer.duration || Infinity;
+            const next = Math.max(0, Math.min(maxDur, cur + delta));
+            targetInp.value = formatTime(next);
+            updatePreview();
+          });
+        });
+
+        editor.querySelectorAll('.set-now').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const targetInp = btn.dataset.field === 'start' ? startInput : endInput;
+            targetInp.value = formatTime(video.currentTime || 0);
+            updatePreview();
+          });
+        });
+
+        editor.querySelector('.split-btn').addEventListener('click', () => {
+          splitSpeechSegmentAtPlayhead(seg.id);
+        });
+
+        editor.querySelector('.cancel-btn').addEventListener('click', () => {
+          editingSpeechId = null;
+          renderSpeechSegments();
+        });
+
+        editor.querySelector('.save-btn').addEventListener('click', () => {
+          saveSpeechSegmentTime(seg.id, parseTimeInput(startInput.value), parseTimeInput(endInput.value));
+        });
+
+        item.appendChild(editor);
+      }
 
       speechList.appendChild(item);
     });
@@ -614,12 +951,18 @@
 
     if (duration <= 0) return;
 
-    // 1. Speech segments overlay (Blue bands)
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+    // 1. Speech segments overlay (Blue bands; brighter + top bar when selected)
     for (const seg of speechSegments) {
       const x1 = (seg.start / duration) * width;
       const x2 = (seg.end / duration) * width;
-      ctx.fillRect(x1, 0, Math.max(2, x2 - x1), height);
+      const w = Math.max(2, x2 - x1);
+      const isSelected = selectedSpeechIds.has(seg.id);
+      ctx.fillStyle = isSelected ? 'rgba(56, 189, 248, 0.42)' : 'rgba(56, 189, 248, 0.22)';
+      ctx.fillRect(x1, 0, w, height);
+      if (isSelected) {
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(x1, 0, w, 4);
+      }
     }
 
     // 2. Recorded segments overlay (Green bottom bar + subtle tint)
@@ -845,6 +1188,21 @@
 
   tabRecords.addEventListener('click', () => switchTab('records'));
   tabSpeech.addEventListener('click', () => switchTab('speech'));
+
+  // Speech Edit Toolbar Listeners
+  selectAllSpeechCheckbox.addEventListener('change', (e) => {
+    if (e.target.checked) {
+      speechSegments.forEach((s) => selectedSpeechIds.add(s.id));
+    } else {
+      selectedSpeechIds.clear();
+    }
+    renderSpeechSegments();
+    drawWaveform();
+  });
+
+  mergeSpeechBtn.addEventListener('click', mergeSelectedSpeechSegments);
+  deleteSelectedSpeechBtn.addEventListener('click', deleteSelectedSpeechSegments);
+  undoSpeechBtn.addEventListener('click', undoSpeechEdit);
 
   // Global Keyboard Shortcuts
   document.addEventListener('keydown', (e) => {

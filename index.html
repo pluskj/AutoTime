@@ -220,6 +220,20 @@
               </div>
             </div>
 
+            <div class="speech-edit-bar" id="speechEditBar">
+              <div class="speech-edit-left">
+                <label class="select-all-label" title="대사 구간 전체 선택 / 해제">
+                  <input type="checkbox" id="selectAllSpeechCheckbox" disabled />
+                  <span id="selectedSpeechCount">선택 0개</span>
+                </label>
+              </div>
+              <div class="speech-edit-actions">
+                <button id="mergeSpeechBtn" class="mini-btn accent" disabled title="선택한 2개 이상의 대사 구간을 하나로 합칩니다">선택 합치기</button>
+                <button id="deleteSelectedSpeechBtn" class="mini-btn danger" disabled title="선택한 대사 구간을 삭제합니다">선택 삭제</button>
+                <button id="undoSpeechBtn" class="mini-btn" disabled title="직전 편집을 되돌립니다">되돌리기</button>
+              </div>
+            </div>
+
             <div class="segment-list" id="speechList">
               <div class="list-empty">
                 동영상을 불러오면 음성을 분석하여<br />
