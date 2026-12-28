@@ -1,0 +1,870 @@
+/**
+ * AutoTime — 동영상 재생·정지 시간 자동 기록 및 음성 대사 구간 분석 웹앱
+ */
+(function () {
+  'use strict';
+
+  // DOM Elements
+  const video = document.getElementById('videoPlayer');
+  const videoFileInput = document.getElementById('videoFileInput');
+  const dropZone = document.getElementById('dropZone');
+  const emptyOverlay = document.getElementById('emptyOverlay');
+  const fileMeta = document.getElementById('fileMeta');
+
+  const playPauseBtn = document.getElementById('playPauseBtn');
+  const playPauseIcon = document.getElementById('playPauseIcon');
+  const playPauseLabel = document.getElementById('playPauseLabel');
+  const stepBackBtn = document.getElementById('stepBackBtn');
+  const stepFwdBtn = document.getElementById('stepFwdBtn');
+  const fineBackBtn = document.getElementById('fineBackBtn');
+  const fineFwdBtn = document.getElementById('fineFwdBtn');
+  const playbackRateSelect = document.getElementById('playbackRateSelect');
+  const autoRecordToggle = document.getElementById('autoRecordToggle');
+
+  const currentTimeDisplay = document.getElementById('currentTimeDisplay');
+  const totalDurationDisplay = document.getElementById('totalDurationDisplay');
+  const segmentPlayBadge = document.getElementById('segmentPlayBadge');
+  const segmentPlayText = document.getElementById('segmentPlayText');
+
+  // Waveform & Analysis Controls
+  const waveformWrap = document.getElementById('waveformWrap');
+  const waveformCanvas = document.getElementById('waveformCanvas');
+  const waveformTooltip = document.getElementById('waveformTooltip');
+  const analysisStatus = document.getElementById('analysisStatus');
+
+  const thresholdSlider = document.getElementById('thresholdSlider');
+  const thresholdVal = document.getElementById('thresholdVal');
+  const minSpeechSlider = document.getElementById('minSpeechSlider');
+  const minSpeechVal = document.getElementById('minSpeechVal');
+  const minSilenceSlider = document.getElementById('minSilenceSlider');
+  const minSilenceVal = document.getElementById('minSilenceVal');
+  const reanalyzeBtn = document.getElementById('reanalyzeBtn');
+
+  // Live Timer Card (Right Side)
+  const liveTimerCard = document.getElementById('liveTimerCard');
+  const liveStatusPill = document.getElementById('liveStatusPill');
+  const liveHint = document.getElementById('liveHint');
+  const liveDurationSec = document.getElementById('liveDurationSec');
+  const liveDurationFormatted = document.getElementById('liveDurationFormatted');
+  const liveStartTime = document.getElementById('liveStartTime');
+  const liveEndTime = document.getElementById('liveEndTime');
+
+  // Tabs & Lists
+  const tabRecords = document.getElementById('tabRecords');
+  const tabSpeech = document.getElementById('tabSpeech');
+  const panelRecords = document.getElementById('panelRecords');
+  const panelSpeech = document.getElementById('panelSpeech');
+
+  const recordCountBadge = document.getElementById('recordCountBadge');
+  const speechCountBadge = document.getElementById('speechCountBadge');
+  const recordsSummary = document.getElementById('recordsSummary');
+  const speechSummary = document.getElementById('speechSummary');
+  const recordList = document.getElementById('recordList');
+  const speechList = document.getElementById('speechList');
+
+  const exportCsvBtn = document.getElementById('exportCsvBtn');
+  const exportSrtBtn = document.getElementById('exportSrtBtn');
+  const copyRecordsBtn = document.getElementById('copyRecordsBtn');
+  const clearRecordsBtn = document.getElementById('clearRecordsBtn');
+  const importAllSpeechBtn = document.getElementById('importAllSpeechBtn');
+  const exportSpeechSrtBtn = document.getElementById('exportSpeechSrtBtn');
+
+  const toastEl = document.getElementById('toast');
+
+  // App State
+  const analyzer = new window.AudioAnalyzer();
+  let currentFile = null;
+  let currentObjectUrl = null;
+  let isVideoLoaded = false;
+
+  // Play -> Stop tracking state
+  let playStartTime = null; // 재생 시작 시점(초)
+  let activeSegmentPlayback = null; // { type: 'record'|'speech', id, start, end }
+  let records = []; // { id, start, end, duration, note }
+  let speechSegments = []; // { id, start, end, duration }
+  let nextRecordId = 1;
+  let rafId = null;
+  let toastTimer = null;
+
+  /* =========================================================
+   * Formatting Utilities
+   * ========================================================= */
+  function formatTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) sec = 0;
+    const hours = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    const secs = Math.floor(sec % 60);
+    const ms = Math.round((sec - Math.floor(sec)) * 1000);
+
+    const mm = String(mins).padStart(2, '0');
+    const ss = String(secs).padStart(2, '0');
+    const mmm = String(ms === 1000 ? 999 : ms).padStart(3, '0');
+
+    if (hours > 0) {
+      return `${String(hours).padStart(2, '0')}:${mm}:${ss}.${mmm}`;
+    }
+    return `${mm}:${ss}.${mmm}`;
+  }
+
+  function formatSrtTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) sec = 0;
+    const hours = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    const secs = Math.floor(sec % 60);
+    const ms = Math.min(999, Math.round((sec - Math.floor(sec)) * 1000));
+    return (
+      String(hours).padStart(2, '0') + ':' +
+      String(mins).padStart(2, '0') + ':' +
+      String(secs).padStart(2, '0') + ',' +
+      String(ms).padStart(3, '0')
+    );
+  }
+
+  function formatSec(sec) {
+    if (!Number.isFinite(sec) || sec < 0) sec = 0;
+    return `${sec.toFixed(2)}초`;
+  }
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.classList.add('hidden');
+    }, 2400);
+  }
+
+  /* =========================================================
+   * File Loading & Audio Analysis
+   * ========================================================= */
+  function handleFileSelected(file) {
+    if (!file) return;
+
+    if (currentObjectUrl) {
+      URL.revokeObjectURL(currentObjectUrl);
+    }
+
+    currentFile = file;
+    currentObjectUrl = URL.createObjectURL(file);
+    video.src = currentObjectUrl;
+    video.load();
+
+    // Reset state for new video
+    records = [];
+    speechSegments = [];
+    nextRecordId = 1;
+    playStartTime = null;
+    activeSegmentPlayback = null;
+    hideSegmentPlayBadge();
+
+    emptyOverlay.classList.add('hidden');
+    fileMeta.textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)`;
+    fileMeta.title = file.name;
+
+    resetLiveTimer();
+    renderRecords();
+    renderSpeechSegments();
+
+    // Start offline audio analysis in parallel
+    runAudioAnalysis(file);
+  }
+
+  async function runAudioAnalysis(file) {
+    if (!file) return;
+    analysisStatus.textContent = '음성 트랙 분석 준비 중...';
+    setAnalysisControlsEnabled(false);
+
+    try {
+      const result = await analyzer.analyzeFile(file, (msg) => {
+        analysisStatus.textContent = msg;
+      });
+
+      // 추천 임계값 자동 설정
+      thresholdSlider.value = result.suggestedThresholdDb;
+      updateSliderLabels();
+
+      setAnalysisControlsEnabled(true);
+      recomputeSpeechSegments();
+
+      analysisStatus.textContent = `음성 분석 완료 · 대사 ${speechSegments.length}개 검출됨`;
+      showToast(`음성 분석 완료: 대사 구간 ${speechSegments.length}개를 찾았습니다.`);
+    } catch (err) {
+      console.error('Audio analysis failed:', err);
+      analysisStatus.textContent = '음성 자동 분석 불가 (오디오 트랙 없음 또는 미지원 코덱) — 수동 재생·정지 기록은 정상 작동합니다.';
+      setAnalysisControlsEnabled(false);
+      reanalyzeBtn.disabled = false;
+      drawWaveform();
+    }
+  }
+
+  function recomputeSpeechSegments() {
+    if (!analyzer.frameDb) return;
+    const thresholdDb = Number(thresholdSlider.value);
+    const minSpeechSec = Number(minSpeechSlider.value);
+    const minSilenceSec = Number(minSilenceSlider.value);
+
+    speechSegments = analyzer.detectSpeechSegments({
+      thresholdDb,
+      minSpeechSec,
+      minSilenceSec
+    });
+
+    analysisStatus.textContent = `음성 분석 완료 · 대사 ${speechSegments.length}개 검출됨`;
+    renderSpeechSegments();
+    drawWaveform();
+  }
+
+  function setAnalysisControlsEnabled(enabled) {
+    thresholdSlider.disabled = !enabled;
+    minSpeechSlider.disabled = !enabled;
+    minSilenceSlider.disabled = !enabled;
+    reanalyzeBtn.disabled = !enabled;
+  }
+
+  function setPlayerControlsEnabled(enabled) {
+    playPauseBtn.disabled = !enabled;
+    stepBackBtn.disabled = !enabled;
+    stepFwdBtn.disabled = !enabled;
+    fineBackBtn.disabled = !enabled;
+    fineFwdBtn.disabled = !enabled;
+    playbackRateSelect.disabled = !enabled;
+  }
+
+  /* =========================================================
+   * Video Playback & Play-Stop Automatic Time Recording
+   * ========================================================= */
+  video.addEventListener('loadedmetadata', () => {
+    isVideoLoaded = true;
+    setPlayerControlsEnabled(true);
+    totalDurationDisplay.textContent = formatTime(video.duration);
+    currentTimeDisplay.textContent = formatTime(0);
+    drawWaveform();
+  });
+
+  video.addEventListener('play', () => {
+    updatePlayButtonUI(true);
+
+    // 구간 미리듣기(Segment Preview)가 아닌 일반 재생일 때 시작 시간 캡처
+    if (!activeSegmentPlayback) {
+      playStartTime = video.currentTime;
+      updateLiveTimerPlaying(playStartTime, video.currentTime);
+    }
+
+    startAnimationLoop();
+  });
+
+  video.addEventListener('pause', () => {
+    updatePlayButtonUI(false);
+    stopAnimationLoop();
+
+    // 구간 미리듣기 종료 처리
+    if (activeSegmentPlayback) {
+      activeSegmentPlayback = null;
+      hideSegmentPlayBadge();
+      renderRecords();
+      renderSpeechSegments();
+      drawWaveform();
+      return;
+    }
+
+    // 일반 재생 → 정지: 시작~정지 시간 표시 및 자동 기록
+    if (playStartTime !== null) {
+      const endTime = video.currentTime;
+      const startTime = playStartTime;
+      const duration = endTime - startTime;
+      playStartTime = null;
+
+      if (duration >= 0.05) {
+        updateLiveTimerRecorded(startTime, endTime, duration);
+        if (autoRecordToggle.checked) {
+          addRecord(startTime, endTime, '');
+        }
+      } else {
+        // 0.05초 미만 이동(단순 시크 등)은 대기 상태로 유지
+        resetLiveTimer();
+      }
+    }
+
+    drawWaveform();
+  });
+
+  video.addEventListener('ended', () => {
+    // ended 이벤트 직전에 pause 이벤트가 발생하므로 UI만 정리
+    updatePlayButtonUI(false);
+  });
+
+  video.addEventListener('seeked', () => {
+    currentTimeDisplay.textContent = formatTime(video.currentTime);
+    // 재생 중에 사용자가 타임라인을 이동(seek)한 경우, 이동한 지점을 새 시작점으로 갱신
+    if (!video.paused && !activeSegmentPlayback) {
+      playStartTime = video.currentTime;
+      updateLiveTimerPlaying(playStartTime, video.currentTime);
+    }
+    drawWaveform();
+  });
+
+  function startAnimationLoop() {
+    stopAnimationLoop();
+    const tick = () => {
+      const now = video.currentTime;
+      currentTimeDisplay.textContent = formatTime(now);
+
+      // 구간 재생 중 목표 종료 시점 도달 시 자동 정지
+      if (activeSegmentPlayback && now >= activeSegmentPlayback.end) {
+        video.pause();
+        video.currentTime = activeSegmentPlayback.end;
+        return;
+      }
+
+      // 일반 재생 중이면 우측 라이브 타이머 실시간 업데이트
+      if (!activeSegmentPlayback && playStartTime !== null) {
+        updateLiveTimerPlaying(playStartTime, now);
+      }
+
+      drawWaveform();
+      if (!video.paused) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function stopAnimationLoop() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  function togglePlayPause() {
+    if (!isVideoLoaded) return;
+    if (video.paused) {
+      video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }
+
+  function seekBy(deltaSec) {
+    if (!isVideoLoaded) return;
+    const next = Math.max(0, Math.min(video.duration || 0, video.currentTime + deltaSec));
+    video.currentTime = next;
+    currentTimeDisplay.textContent = formatTime(next);
+    drawWaveform();
+  }
+
+  function playSegment(type, id, start, end) {
+    if (!isVideoLoaded) return;
+
+    // 이미 같은 구간을 재생 중이면 정지
+    if (activeSegmentPlayback && activeSegmentPlayback.type === type && activeSegmentPlayback.id === id && !video.paused) {
+      video.pause();
+      return;
+    }
+
+    // 기존 일반 재생이 진행 중이었다면 기록하지 않고 전환
+    playStartTime = null;
+    activeSegmentPlayback = { type, id, start, end };
+
+    video.currentTime = start;
+    showSegmentPlayBadge(
+      `${type === 'speech' ? '대사' : '기록'} #${id} (${formatTime(start)} → ${formatTime(end)}, ${formatSec(end - start)})`
+    );
+
+    // 우측 라이브 타이머에도 해당 구간 정보 표시
+    updateLiveTimerRecorded(start, end, end - start, type === 'speech' ? '음성 대사 구간 재생' : '기록 구간 재생');
+
+    renderRecords();
+    renderSpeechSegments();
+    video.play().catch(() => {});
+  }
+
+  function updatePlayButtonUI(isPlaying) {
+    if (isPlaying) {
+      playPauseBtn.classList.add('playing');
+      playPauseIcon.textContent = '⏸';
+      playPauseLabel.textContent = '정지';
+    } else {
+      playPauseBtn.classList.remove('playing');
+      playPauseIcon.textContent = '▶';
+      playPauseLabel.textContent = '재생';
+    }
+  }
+
+  function showSegmentPlayBadge(text) {
+    segmentPlayText.textContent = text;
+    segmentPlayBadge.classList.remove('hidden');
+  }
+
+  function hideSegmentPlayBadge() {
+    segmentPlayBadge.classList.add('hidden');
+  }
+
+  /* =========================================================
+   * Live Time Display Card (Right Side of Video)
+   * ========================================================= */
+  function resetLiveTimer() {
+    liveTimerCard.dataset.state = 'idle';
+    liveStatusPill.textContent = '대기 중';
+    liveHint.textContent = '재생 후 정지하면 시간이 표시되고 기록됩니다';
+    liveDurationSec.textContent = '0.00초';
+    liveDurationFormatted.textContent = '00:00.000';
+    liveStartTime.textContent = '--:--.---';
+    liveEndTime.textContent = '--:--.---';
+  }
+
+  function updateLiveTimerPlaying(start, current) {
+    const elapsed = Math.max(0, current - start);
+    liveTimerCard.dataset.state = 'playing';
+    liveStatusPill.textContent = '재생 중 (측정 중)';
+    liveHint.textContent = '정지 버튼을 누르면 이 구간이 기록됩니다';
+    liveDurationSec.textContent = formatSec(elapsed);
+    liveDurationFormatted.textContent = formatTime(elapsed);
+    liveStartTime.textContent = formatTime(start);
+    liveEndTime.textContent = formatTime(current);
+  }
+
+  function updateLiveTimerRecorded(start, end, duration, customLabel) {
+    liveTimerCard.dataset.state = 'recorded';
+    liveStatusPill.textContent = customLabel || (autoRecordToggle.checked ? '정지 · 자동 기록됨' : '정지 · 측정 완료');
+    liveHint.textContent = `${formatTime(start)} 부터 ${formatTime(end)} 까지`;
+    liveDurationSec.textContent = formatSec(duration);
+    liveDurationFormatted.textContent = formatTime(duration);
+    liveStartTime.textContent = formatTime(start);
+    liveEndTime.textContent = formatTime(end);
+  }
+
+  /* =========================================================
+   * Records & Speech List Rendering
+   * ========================================================= */
+  function addRecord(start, end, note) {
+    const duration = Math.max(0, end - start);
+    const rec = {
+      id: nextRecordId++,
+      start: Number(start.toFixed(3)),
+      end: Number(end.toFixed(3)),
+      duration: Number(duration.toFixed(3)),
+      note: note || ''
+    };
+    records.unshift(rec); // 최신 기록이 맨 위에 표시
+    renderRecords();
+    drawWaveform();
+    return rec;
+  }
+
+  function renderRecords() {
+    recordCountBadge.textContent = records.length;
+    const totalSec = records.reduce((sum, r) => sum + r.duration, 0);
+    recordsSummary.textContent = `총 ${records.length}개 기록 · 합계 ${formatSec(totalSec)}`;
+
+    const hasItems = records.length > 0;
+    exportCsvBtn.disabled = !hasItems;
+    exportSrtBtn.disabled = !hasItems;
+    copyRecordsBtn.disabled = !hasItems;
+    clearRecordsBtn.disabled = !hasItems;
+
+    if (!hasItems) {
+      recordList.innerHTML = `
+        <div class="list-empty">
+          아직 기록된 구간이 없습니다.<br />
+          동영상을 <strong>재생 → 정지</strong>하면 시작·정지 시간과 재생 길이가 자동으로 기록됩니다.
+        </div>`;
+      return;
+    }
+
+    recordList.innerHTML = '';
+    records.forEach((rec) => {
+      const isPlayingThis = activeSegmentPlayback && activeSegmentPlayback.type === 'record' && activeSegmentPlayback.id === rec.id;
+      const item = document.createElement('div');
+      item.className = `segment-item record-item${isPlayingThis ? ' active-playing' : ''}`;
+
+      item.innerHTML = `
+        <div class="segment-top">
+          <span class="segment-index mono">#${rec.id}</span>
+          <div class="segment-range mono">
+            <span>${formatTime(rec.start)}</span>
+            <span class="muted">→</span>
+            <span>${formatTime(rec.end)}</span>
+          </div>
+          <span class="segment-duration-pill mono">${formatSec(rec.duration)}</span>
+        </div>
+        <div class="segment-bottom">
+          <input type="text" class="segment-note" placeholder="대사 또는 메모 입력..." value="${escapeAttr(rec.note)}" />
+          <button class="icon-btn play" title="이 구간만 재생">${isPlayingThis ? '⏸ 정지' : '▶ 재생'}</button>
+          <button class="icon-btn delete" title="삭제">삭제</button>
+        </div>
+      `;
+
+      const noteInput = item.querySelector('.segment-note');
+      noteInput.addEventListener('input', (e) => {
+        rec.note = e.target.value;
+      });
+      // 메모 입력 시 스페이스바가 비디오를 제어하지 않도록 전파 차단
+      noteInput.addEventListener('keydown', (e) => e.stopPropagation());
+
+      item.querySelector('.icon-btn.play').addEventListener('click', () => {
+        playSegment('record', rec.id, rec.start, rec.end);
+      });
+
+      item.querySelector('.icon-btn.delete').addEventListener('click', () => {
+        records = records.filter((r) => r.id !== rec.id);
+        renderRecords();
+        drawWaveform();
+      });
+
+      recordList.appendChild(item);
+    });
+  }
+
+  function renderSpeechSegments() {
+    speechCountBadge.textContent = speechSegments.length;
+    const totalSpeech = speechSegments.reduce((sum, s) => sum + s.duration, 0);
+    speechSummary.textContent = `분석된 대사 ${speechSegments.length}개 · 총 발화 ${formatSec(totalSpeech)}`;
+
+    const hasItems = speechSegments.length > 0;
+    importAllSpeechBtn.disabled = !hasItems;
+    exportSpeechSrtBtn.disabled = !hasItems;
+
+    if (!hasItems) {
+      speechList.innerHTML = `
+        <div class="list-empty">
+          ${analyzer.frameDb
+            ? '현재 임계값에서 검출된 대사 구간이 없습니다.<br />아래 <strong>음성 감지 임계값</strong>을 낮춰보세요.'
+            : '동영상을 불러오면 음성을 분석하여<br />대사가 언제부터 언제까지 몇 초 동안 나오는지 미리 표시합니다.'}
+        </div>`;
+      return;
+    }
+
+    speechList.innerHTML = '';
+    speechSegments.forEach((seg) => {
+      const isPlayingThis = activeSegmentPlayback && activeSegmentPlayback.type === 'speech' && activeSegmentPlayback.id === seg.id;
+      const item = document.createElement('div');
+      item.className = `segment-item speech-item${isPlayingThis ? ' active-playing' : ''}`;
+
+      item.innerHTML = `
+        <div class="segment-top">
+          <span class="segment-index mono">대사 ${seg.id}</span>
+          <div class="segment-range mono">
+            <span>${formatTime(seg.start)}</span>
+            <span class="muted">→</span>
+            <span>${formatTime(seg.end)}</span>
+          </div>
+          <span class="segment-duration-pill mono">${formatSec(seg.duration)}</span>
+        </div>
+        <div class="segment-bottom">
+          <span class="muted" style="font-size:11px; flex:1;">${seg.start.toFixed(2)}s ~ ${seg.end.toFixed(2)}s</span>
+          <button class="icon-btn play" title="이 대사 구간 재생">${isPlayingThis ? '⏸ 정지' : '▶ 구간 재생'}</button>
+          <button class="icon-btn copy-to-rec" title="재생·정지 기록 목록에 추가">+ 기록 추가</button>
+        </div>
+      `;
+
+      item.querySelector('.icon-btn.play').addEventListener('click', () => {
+        playSegment('speech', seg.id, seg.start, seg.end);
+      });
+
+      item.querySelector('.icon-btn.copy-to-rec').addEventListener('click', () => {
+        addRecord(seg.start, seg.end, `음성 분석 대사 #${seg.id}`);
+        showToast(`대사 #${seg.id} 구간을 기록 목록에 추가했습니다.`);
+      });
+
+      speechList.appendChild(item);
+    });
+  }
+
+  function escapeAttr(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  /* =========================================================
+   * Waveform & Segment Timeline Canvas Renderer
+   * ========================================================= */
+  function drawWaveform() {
+    const rect = waveformWrap.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.floor(rect.width);
+    const height = Math.floor(rect.height);
+
+    if (waveformCanvas.width !== width * dpr || waveformCanvas.height !== height * dpr) {
+      waveformCanvas.width = width * dpr;
+      waveformCanvas.height = height * dpr;
+    }
+
+    const ctx = waveformCanvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Background
+    ctx.fillStyle = '#0b0f14';
+    ctx.fillRect(0, 0, width, height);
+
+    const duration = video.duration || analyzer.duration || 0;
+
+    // Center line
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, height / 2);
+    ctx.lineTo(width, height / 2);
+    ctx.stroke();
+
+    if (duration <= 0) return;
+
+    // 1. Speech segments overlay (Blue bands)
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+    for (const seg of speechSegments) {
+      const x1 = (seg.start / duration) * width;
+      const x2 = (seg.end / duration) * width;
+      ctx.fillRect(x1, 0, Math.max(2, x2 - x1), height);
+    }
+
+    // 2. Recorded segments overlay (Green bottom bar + subtle tint)
+    for (const rec of records) {
+      const x1 = (rec.start / duration) * width;
+      const x2 = (rec.end / duration) * width;
+      const w = Math.max(2, x2 - x1);
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.16)';
+      ctx.fillRect(x1, 0, w, height);
+      ctx.fillStyle = '#34d399';
+      ctx.fillRect(x1, height - 5, w, 5);
+    }
+
+    // 3. Active live recording range (Amber tint while playing)
+    if (!video.paused && playStartTime !== null && !activeSegmentPlayback) {
+      const x1 = (playStartTime / duration) * width;
+      const x2 = (video.currentTime / duration) * width;
+      ctx.fillStyle = 'rgba(251, 191, 36, 0.24)';
+      ctx.fillRect(Math.min(x1, x2), 0, Math.abs(x2 - x1), height);
+    }
+
+    // 4. Audio waveform bars
+    const peaks = analyzer.waveformPeaks;
+    if (peaks && peaks.length > 0) {
+      const midY = height / 2;
+      const maxBarH = height * 0.42;
+      const step = width / peaks.length;
+
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
+      for (let i = 0; i < peaks.length; i++) {
+        const barH = Math.max(1, peaks[i] * maxBarH);
+        const x = i * step;
+        ctx.fillRect(x, midY - barH, Math.max(1, step - 0.5), barH * 2);
+      }
+    }
+
+    // 5. Playhead cursor
+    const playheadX = Math.max(0, Math.min(width, (video.currentTime / duration) * width));
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(playheadX, 0);
+    ctx.lineTo(playheadX, height);
+    ctx.stroke();
+  }
+
+  // Waveform click to seek + hover tooltip
+  waveformWrap.addEventListener('click', (e) => {
+    if (!isVideoLoaded || !video.duration) return;
+    const rect = waveformWrap.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    video.currentTime = ratio * video.duration;
+    currentTimeDisplay.textContent = formatTime(video.currentTime);
+    drawWaveform();
+  });
+
+  waveformWrap.addEventListener('mousemove', (e) => {
+    const duration = video.duration || analyzer.duration || 0;
+    if (duration <= 0) return;
+    const rect = waveformWrap.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const t = (x / rect.width) * duration;
+    waveformTooltip.textContent = formatTime(t);
+    waveformTooltip.style.left = `${Math.max(36, Math.min(rect.width - 36, x))}px`;
+    waveformTooltip.classList.remove('hidden');
+  });
+
+  waveformWrap.addEventListener('mouseleave', () => {
+    waveformTooltip.classList.add('hidden');
+  });
+
+  window.addEventListener('resize', drawWaveform);
+
+  /* =========================================================
+   * Export & Clipboard Utilities
+   * ========================================================= */
+  function downloadFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function getBaseFilename() {
+    if (!currentFile) return 'autotime';
+    return currentFile.name.replace(/\.[^.]+$/, '');
+  }
+
+  exportCsvBtn.addEventListener('click', () => {
+    const ordered = [...records].reverse();
+    const header = '번호,시작시간,정지시간,시작(초),정지(초),재생길이(초),메모\n';
+    const rows = ordered.map((r, i) => {
+      const noteEsc = `"${String(r.note || '').replace(/"/g, '""')}"`;
+      return `${i + 1},${formatTime(r.start)},${formatTime(r.end)},${r.start.toFixed(3)},${r.end.toFixed(3)},${r.duration.toFixed(3)},${noteEsc}`;
+    });
+    // UTF-8 BOM for Excel Korean compatibility
+    downloadFile(`${getBaseFilename()}_records.csv`, '\uFEFF' + header + rows.join('\n'), 'text/csv;charset=utf-8');
+    showToast('CSV 파일을 다운로드했습니다.');
+  });
+
+  function exportAsSrt(list, suffix) {
+    const srt = list.map((item, idx) => {
+      const text = item.note || `구간 ${idx + 1} (${formatSec(item.duration)})`;
+      return `${idx + 1}\n${formatSrtTime(item.start)} --> ${formatSrtTime(item.end)}\n${text}\n`;
+    }).join('\n');
+    downloadFile(`${getBaseFilename()}_${suffix}.srt`, srt, 'text/plain;charset=utf-8');
+    showToast('SRT 파일을 다운로드했습니다.');
+  }
+
+  exportSrtBtn.addEventListener('click', () => {
+    exportAsSrt([...records].reverse(), 'records');
+  });
+
+  exportSpeechSrtBtn.addEventListener('click', () => {
+    exportAsSrt(speechSegments, 'speech');
+  });
+
+  copyRecordsBtn.addEventListener('click', async () => {
+    const ordered = [...records].reverse();
+    const lines = ordered.map((r, i) =>
+      `#${i + 1}\t${formatTime(r.start)} ~ ${formatTime(r.end)}\t${formatSec(r.duration)}${r.note ? '\t' + r.note : ''}`
+    );
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      showToast('기록 목록을 클립보드에 복사했습니다.');
+    } catch {
+      showToast('클립보드 복사에 실패했습니다.');
+    }
+  });
+
+  clearRecordsBtn.addEventListener('click', () => {
+    if (records.length === 0) return;
+    records = [];
+    nextRecordId = 1;
+    renderRecords();
+    drawWaveform();
+    showToast('기록 목록을 비웠습니다.');
+  });
+
+  importAllSpeechBtn.addEventListener('click', () => {
+    if (speechSegments.length === 0) return;
+    // 시간 순서대로 기록 목록에 추가
+    speechSegments.forEach((seg) => {
+      addRecord(seg.start, seg.end, `음성 분석 대사 #${seg.id}`);
+    });
+    switchTab('records');
+    showToast(`분석된 대사 ${speechSegments.length}개를 기록 목록으로 복사했습니다.`);
+  });
+
+  /* =========================================================
+   * Event Listeners & Keyboard Shortcuts
+   * ========================================================= */
+  videoFileInput.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handleFileSelected(file);
+    e.target.value = '';
+  });
+
+  // Drag & Drop support
+  ['dragenter', 'dragover'].forEach((evt) => {
+    dropZone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      dropZone.classList.add('drag-over');
+    });
+  });
+
+  ['dragleave', 'drop'].forEach((evt) => {
+    dropZone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('drag-over');
+    });
+  });
+
+  dropZone.addEventListener('drop', (e) => {
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handleFileSelected(file);
+  });
+
+  playPauseBtn.addEventListener('click', togglePlayPause);
+  stepBackBtn.addEventListener('click', () => seekBy(-1));
+  stepFwdBtn.addEventListener('click', () => seekBy(1));
+  fineBackBtn.addEventListener('click', () => seekBy(-0.1));
+  fineFwdBtn.addEventListener('click', () => seekBy(0.1));
+
+  playbackRateSelect.addEventListener('change', () => {
+    video.playbackRate = Number(playbackRateSelect.value);
+  });
+
+  // Sliders
+  function updateSliderLabels() {
+    thresholdVal.textContent = `${thresholdSlider.value} dB`;
+    minSpeechVal.textContent = `${Number(minSpeechSlider.value).toFixed(2)}초`;
+    minSilenceVal.textContent = `${Number(minSilenceSlider.value).toFixed(2)}초`;
+  }
+
+  [thresholdSlider, minSpeechSlider, minSilenceSlider].forEach((slider) => {
+    slider.addEventListener('input', () => {
+      updateSliderLabels();
+      recomputeSpeechSegments();
+    });
+  });
+
+  reanalyzeBtn.addEventListener('click', () => {
+    if (currentFile) runAudioAnalysis(currentFile);
+  });
+
+  // Tabs
+  function switchTab(tabName) {
+    const isRecords = tabName === 'records';
+    tabRecords.classList.toggle('active', isRecords);
+    tabRecords.setAttribute('aria-selected', String(isRecords));
+    panelRecords.classList.toggle('active', isRecords);
+
+    tabSpeech.classList.toggle('active', !isRecords);
+    tabSpeech.setAttribute('aria-selected', String(!isRecords));
+    panelSpeech.classList.toggle('active', !isRecords);
+  }
+
+  tabRecords.addEventListener('click', () => switchTab('records'));
+  tabSpeech.addEventListener('click', () => switchTab('speech'));
+
+  // Global Keyboard Shortcuts
+  document.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (!isVideoLoaded) return;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      togglePlayPause();
+    } else if (e.code === 'ArrowLeft') {
+      e.preventDefault();
+      seekBy(e.shiftKey ? -0.1 : -1);
+    } else if (e.code === 'ArrowRight') {
+      e.preventDefault();
+      seekBy(e.shiftKey ? 0.1 : 1);
+    }
+  });
+
+  // Initial render
+  updateSliderLabels();
+  drawWaveform();
+})();

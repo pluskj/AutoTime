@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoTime — 동영상 재생 시간 기록 및 음성 대사 구간 분석기</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">⏱</div>
+        <div>
+          <h1>AutoTime</h1>
+          <p class="subtitle">동영상 재생·정지 시간 자동 기록 &amp; 음성 대사 구간 분석</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <label class="file-btn" for="videoFileInput">
+          <span>동영상 파일 열기</span>
+          <input type="file" id="videoFileInput" accept="video/*,audio/*" hidden />
+        </label>
+        <div class="file-meta" id="fileMeta">불러온 파일 없음</div>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Left: Video Player + Controls + Waveform -->
+      <section class="player-pane">
+        <!-- Video Stage -->
+        <div class="video-stage" id="dropZone">
+          <video id="videoPlayer" preload="metadata" playsinline></video>
+
+          <!-- Empty State Overlay -->
+          <div class="empty-overlay" id="emptyOverlay">
+            <div class="empty-card">
+              <div class="empty-icon">🎬</div>
+              <h2>동영상을 드래그하거나 선택하세요</h2>
+              <p>MP4, WebM, MOV 등 브라우저에서 지원하는 동영상 파일을 불러오면<br />음성 대사 구간을 자동으로 분석하고 재생·정지 시간을 기록합니다.</p>
+              <label class="primary-btn" for="videoFileInput">동영상 파일 선택</label>
+            </div>
+          </div>
+
+          <!-- Playing Segment Badge -->
+          <div class="segment-play-badge hidden" id="segmentPlayBadge">
+            <span class="dot"></span>
+            <span id="segmentPlayText">구간 재생 중</span>
+          </div>
+        </div>
+
+        <!-- Transport Controls -->
+        <div class="controls-bar">
+          <div class="controls-left">
+            <button id="playPauseBtn" class="control-btn primary" disabled title="재생 / 정지 (Space)">
+              <span id="playPauseIcon">▶</span>
+              <span id="playPauseLabel">재생</span>
+            </button>
+            <button id="stepBackBtn" class="control-btn" disabled title="1초 뒤로 (←)">-1s</button>
+            <button id="stepFwdBtn" class="control-btn" disabled title="1초 앞으로 (→)">+1s</button>
+            <button id="fineBackBtn" class="control-btn subtle" disabled title="0.1초 뒤로 (Shift+←)">-0.1s</button>
+            <button id="fineFwdBtn" class="control-btn subtle" disabled title="0.1초 앞으로 (Shift+→)">+0.1s</button>
+          </div>
+
+          <div class="time-readout">
+            <span id="currentTimeDisplay" class="mono">00:00.000</span>
+            <span class="sep">/</span>
+            <span id="totalDurationDisplay" class="mono muted">00:00.000</span>
+          </div>
+
+          <div class="controls-right">
+            <label class="speed-control" title="재생 속도">
+              <span>속도</span>
+              <select id="playbackRateSelect" disabled>
+                <option value="0.5">0.5x</option>
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1.0x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2.0x</option>
+              </select>
+            </label>
+
+            <label class="toggle-chip" title="재생 후 정지할 때마다 자동으로 시간을 기록합니다">
+              <input type="checkbox" id="autoRecordToggle" checked />
+              <span>자동 기록</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Scrubber / Waveform Timeline -->
+        <div class="timeline-card">
+          <div class="timeline-header">
+            <div class="timeline-title">
+              <span>음성 파형 &amp; 구간 타임라인</span>
+              <span class="legend">
+                <span class="legend-item"><i class="swatch speech"></i>음성 대사 분석</span>
+                <span class="legend-item"><i class="swatch record"></i>재생·정지 기록</span>
+              </span>
+            </div>
+            <div class="timeline-status" id="analysisStatus">파일을 불러오면 음성을 분석합니다.</div>
+          </div>
+
+          <div class="waveform-wrap" id="waveformWrap">
+            <canvas id="waveformCanvas"></canvas>
+            <div class="hover-tooltip hidden" id="waveformTooltip">00:00.000</div>
+          </div>
+
+          <!-- Voice Analysis Controls -->
+          <div class="analysis-controls">
+            <div class="slider-group">
+              <label for="thresholdSlider">
+                음성 감지 임계값
+                <strong id="thresholdVal" class="mono">-32 dB</strong>
+              </label>
+              <input type="range" id="thresholdSlider" min="-55" max="-10" step="1" value="-32" disabled />
+            </div>
+
+            <div class="slider-group">
+              <label for="minSpeechSlider">
+                최소 대사 길이
+                <strong id="minSpeechVal" class="mono">0.25초</strong>
+              </label>
+              <input type="range" id="minSpeechSlider" min="0.1" max="2.0" step="0.05" value="0.25" disabled />
+            </div>
+
+            <div class="slider-group">
+              <label for="minSilenceSlider">
+                대사 구분 무음 간격
+                <strong id="minSilenceVal" class="mono">0.35초</strong>
+              </label>
+              <input type="range" id="minSilenceSlider" min="0.1" max="2.0" step="0.05" value="0.35" disabled />
+            </div>
+
+            <button id="reanalyzeBtn" class="control-btn" disabled title="현재 동영상 음성을 다시 분석합니다">
+              음성 다시 분석
+            </button>
+          </div>
+        </div>
+
+        <div class="shortcut-hint">
+          <span><kbd>Space</kbd> 재생/정지 (자동 기록)</span>
+          <span><kbd>←</kbd> <kbd>→</kbd> ±1초 이동</span>
+          <span><kbd>Shift</kbd>+<kbd>←</kbd>/<kbd>→</kbd> ±0.1초 미세 이동</span>
+          <span>파형 클릭: 해당 위치로 이동</span>
+        </div>
+      </section>
+
+      <!-- Right: Live Time Display + Recorded Segments + Analyzed Dialogue -->
+      <aside class="side-pane">
+        <!-- Live / Last Play-Stop Time Display Card -->
+        <section class="live-timer-card" id="liveTimerCard" data-state="idle">
+          <div class="live-timer-header">
+            <span class="status-pill" id="liveStatusPill">대기 중</span>
+            <span class="live-hint" id="liveHint">재생 후 정지하면 시간이 표시되고 기록됩니다</span>
+          </div>
+
+          <div class="duration-hero">
+            <div class="duration-label">재생 시간 (시작 → 정지)</div>
+            <div class="duration-value mono" id="liveDurationSec">0.00초</div>
+            <div class="duration-sub mono" id="liveDurationFormatted">00:00.000</div>
+          </div>
+
+          <div class="range-grid">
+            <div class="range-box">
+              <span class="range-label">시작 시간 (From)</span>
+              <span class="range-value mono" id="liveStartTime">--:--.---</span>
+            </div>
+            <div class="range-arrow">→</div>
+            <div class="range-box">
+              <span class="range-label">정지 시간 (To)</span>
+              <span class="range-value mono" id="liveEndTime">--:--.---</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tabs: Manual Play/Stop Records vs Pre-Analyzed Speech Segments -->
+        <section class="panel-tabs-container">
+          <div class="tabs-header" role="tablist">
+            <button class="tab-btn active" id="tabRecords" role="tab" aria-selected="true" data-tab="records">
+              재생·정지 기록
+              <span class="badge" id="recordCountBadge">0</span>
+            </button>
+            <button class="tab-btn" id="tabSpeech" role="tab" aria-selected="false" data-tab="speech">
+              음성 대사 분석
+              <span class="badge" id="speechCountBadge">0</span>
+            </button>
+          </div>
+
+          <!-- Tab 1: Manual Play-Stop Records -->
+          <div class="tab-panel active" id="panelRecords" role="tabpanel">
+            <div class="panel-toolbar">
+              <div class="panel-summary" id="recordsSummary">총 0개 기록 · 합계 0.00초</div>
+              <div class="toolbar-actions">
+                <button id="exportCsvBtn" class="mini-btn" disabled title="CSV 파일 다운로드">CSV</button>
+                <button id="exportSrtBtn" class="mini-btn" disabled title="SRT 자막 타임코드 다운로드">SRT</button>
+                <button id="copyRecordsBtn" class="mini-btn" disabled title="클립보드 복사">복사</button>
+                <button id="clearRecordsBtn" class="mini-btn danger" disabled title="기록 전체 삭제">비우기</button>
+              </div>
+            </div>
+
+            <div class="segment-list" id="recordList">
+              <div class="list-empty">
+                아직 기록된 구간이 없습니다.<br />
+                동영상을 <strong>재생 → 정지</strong>하면 시작·정지 시간과 재생 길이가 자동으로 기록됩니다.
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Pre-Analyzed Speech Segments -->
+          <div class="tab-panel" id="panelSpeech" role="tabpanel">
+            <div class="panel-toolbar">
+              <div class="panel-summary" id="speechSummary">분석된 대사 0개 · 총 발화 0.00초</div>
+              <div class="toolbar-actions">
+                <button id="importAllSpeechBtn" class="mini-btn accent" disabled title="분석된 대사 구간을 모두 기록 목록으로 복사">전체 기록으로 복사</button>
+                <button id="exportSpeechSrtBtn" class="mini-btn" disabled title="분석된 대사 구간을 SRT로 저장">SRT</button>
+              </div>
+            </div>
+
+            <div class="segment-list" id="speechList">
+              <div class="list-empty">
+                동영상을 불러오면 음성을 분석하여<br />
+                대사가 언제부터 언제까지 몇 초 동안 나오는지 미리 표시합니다.
+              </div>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="audioAnalyzer.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
