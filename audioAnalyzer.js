@@ -10,7 +10,9 @@
   'use strict';
 
   const FRAME_MS = 20; // 20ms 프레임 단위로 에너지 측정
-  const WAVEFORM_BINS = 800; // 파형 시각화 해상도
+  const MIN_WAVEFORM_BINS = 1600; // 기본 파형 해상도
+  const MAX_WAVEFORM_BINS = 24000; // 확대 시 선명한 최대 파형 해상도
+  const BINS_PER_SEC = 60; // 초당 60개 피크 (최대 20x 확대에서도 선명)
   const PAD_SEC = 0.06; // 대사 앞뒤 자음 잘림 방지 여백 (60ms)
 
   class AudioAnalyzer {
@@ -51,10 +53,14 @@
       const sampleRate = decodedBuffer.sampleRate;
       const length = decodedBuffer.length;
 
-      // 1. 원본 모노 믹스다운으로 파형 피크 추출
+      // 1. 원본 모노 믹스다운으로 고해상도 파형 피크 추출 (확대 시 선명하게 표시)
       report('음성 파형 생성 중...');
       const rawMono = this._mixToMono(decodedBuffer);
-      this.waveformPeaks = this._extractPeaks(rawMono, WAVEFORM_BINS);
+      const binCount = Math.max(
+        MIN_WAVEFORM_BINS,
+        Math.min(MAX_WAVEFORM_BINS, Math.round(this.duration * BINS_PER_SEC))
+      );
+      this.waveformPeaks = this._extractPeaks(rawMono, binCount);
 
       // 2. 사람 목소리 대역(250Hz ~ 3500Hz) 대역 통과 필터 적용
       report('사람 목소리 대역 필터링 중...');

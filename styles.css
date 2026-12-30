@@ -471,14 +471,124 @@ html, body {
   color: var(--text-secondary);
 }
 
+.timeline-header-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 3px 7px;
+}
+
+.zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.zoom-btn.text {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.zoom-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.zoom-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+#zoomSlider {
+  width: 78px;
+  accent-color: var(--accent-blue);
+  cursor: pointer;
+}
+
+.zoom-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-blue);
+  min-width: 34px;
+  text-align: center;
+}
+
+.zoom-follow {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-left: 3px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+}
+
+.zoom-follow input {
+  accent-color: var(--accent-blue);
+}
+
 .waveform-wrap {
   position: relative;
-  height: 86px;
+  height: 102px;
   background: var(--bg-app);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   overflow: hidden;
   cursor: crosshair;
+  user-select: none;
+}
+
+.waveform-wrap.zoomed {
+  cursor: grab;
+}
+
+.waveform-wrap.dragging {
+  cursor: grabbing;
+}
+
+.waveform-scroll-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.waveform-scroll-row input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent-blue);
+  cursor: pointer;
+}
+
+.scroll-time {
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 56px;
+}
+
+.scroll-time:last-child {
+  text-align: right;
 }
 
 #waveformCanvas {

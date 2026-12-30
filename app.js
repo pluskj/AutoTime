@@ -36,6 +36,17 @@
   const waveformTooltip = document.getElementById('waveformTooltip');
   const analysisStatus = document.getElementById('analysisStatus');
 
+  const zoomOutBtn = document.getElementById('zoomOutBtn');
+  const zoomInBtn = document.getElementById('zoomInBtn');
+  const zoomSlider = document.getElementById('zoomSlider');
+  const zoomLabel = document.getElementById('zoomLabel');
+  const zoomResetBtn = document.getElementById('zoomResetBtn');
+  const followPlayheadToggle = document.getElementById('followPlayheadToggle');
+  const waveformScrollRow = document.getElementById('waveformScrollRow');
+  const waveformScrollSlider = document.getElementById('waveformScrollSlider');
+  const viewRangeStart = document.getElementById('viewRangeStart');
+  const viewRangeEnd = document.getElementById('viewRangeEnd');
+
   const thresholdSlider = document.getElementById('thresholdSlider');
   const thresholdVal = document.getElementById('thresholdVal');
   const minSpeechSlider = document.getElementById('minSpeechSlider');
@@ -110,6 +121,14 @@
   let autoSaveTimer = null;
   let loadedProjectBeforeVideo = false; // 동영상을 열기 전에 JSON 프로젝트를 먼저 불러온 경우 보존
   let importedProjectMeta = null; // { videoName }
+
+  // Waveform Zoom & Pan State
+  let waveformZoom = 1; // 1x ~ 20x
+  let waveformViewStart = 0; // 현재 화면 왼쪽 끝 시간(초)
+  let isDraggingWaveform = false;
+  let dragStartX = 0;
+  let dragStartViewStart = 0;
+  let dragDidMove = false;
 
   /* =========================================================
    * Formatting Utilities
@@ -367,6 +386,7 @@
     playStartTime = null;
     activeSegmentPlayback = null;
     hideSegmentPlayBadge();
+    resetWaveformZoom();
 
     emptyOverlay.classList.add('hidden');
     fileMeta.textContent = `${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)`;
@@ -487,6 +507,10 @@
     fineBackBtn.disabled = !enabled;
     fineFwdBtn.disabled = !enabled;
     playbackRateSelect.disabled = !enabled;
+    zoomOutBtn.disabled = !enabled;
+    zoomInBtn.disabled = !enabled;
+    zoomSlider.disabled = !enabled;
+    zoomResetBtn.disabled = !enabled;
   }
 
   /* =========================================================
@@ -580,6 +604,11 @@
         updateLiveTimerPlaying(playStartTime, now);
       }
 
+      // 확대 상태에서 재생 위치 자동 추적
+      if (waveformZoom > 1 && followPlayheadToggle.checked && !isDraggingWaveform) {
+        ensureTimeVisible(now, false);
+      }
+
       drawWaveform();
       if (!video.paused) {
         rafId = requestAnimationFrame(tick);
@@ -609,6 +638,7 @@
     const next = Math.max(0, Math.min(video.duration || 0, video.currentTime + deltaSec));
     video.currentTime = next;
     currentTimeDisplay.textContent = formatTime(next);
+    if (waveformZoom > 1) ensureTimeVisible(next, false);
     drawWaveform();
   }
 
@@ -626,6 +656,9 @@
     activeSegmentPlayback = { type, id, start, end };
 
     video.currentTime = start;
+    if (waveformZoom > 1) {
+      ensureTimeVisible((start + end) / 2, true);
+    }
     showSegmentPlayBadge(
       `${type === 'speech' ? '대사' : '기록'} #${id} (${formatTime(start)} → ${formatTime(end)}, ${formatSec(end - start)})`
     );
@@ -1413,8 +1446,109 @@
   }
 
   /* =========================================================
-   * Waveform & Segment Timeline Canvas Renderer
+   * Waveform Zoom, Pan & Timeline Canvas Renderer
    * ========================================================= */
+  function getMediaDuration() {
+    return video.duration || analyzer.duration || 0;
+  }
+
+  function getVisibleRange() {
+    const duration = getMediaDuration();
+    if (duration <= 0) return { start: 0, end: 0, span: 0 };
+    const span = duration / Math.max(1, waveformZoom);
+    const maxStart = Math.max(0, duration - span);
+    const start = Math.max(0, Math.min(maxStart, waveformViewStart));
+    waveformViewStart = start;
+    return { start, end: start + span, span };
+  }
+
+  function formatRulerTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) sec = 0;
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    const mm = String(mins).padStart(2, '0');
+    if (waveformZoom >= 6) {
+      return `${mm}:${rem.toFixed(1).padStart(4, '0')}`;
+    }
+    return `${mm}:${String(Math.floor(rem)).padStart(2, '0')}`;
+  }
+
+  function updateZoomUI() {
+    const duration = getMediaDuration();
+    zoomSlider.value = String(waveformZoom);
+    zoomLabel.textContent = `${waveformZoom.toFixed(1)}x`;
+    waveformWrap.classList.toggle('zoomed', waveformZoom > 1 && duration > 0);
+
+    if (waveformZoom > 1 && duration > 0) {
+      const { start, end, span } = getVisibleRange();
+      const maxStart = Math.max(0.001, duration - span);
+      waveformScrollRow.classList.remove('hidden');
+      waveformScrollSlider.value = String(Math.round((start / maxStart) * 1000));
+      viewRangeStart.textContent = formatRulerTime(start);
+      viewRangeEnd.textContent = formatRulerTime(end);
+    } else {
+      waveformScrollRow.classList.add('hidden');
+    }
+  }
+
+  function resetWaveformZoom() {
+    waveformZoom = 1;
+    waveformViewStart = 0;
+    updateZoomUI();
+  }
+
+  function setWaveformZoom(newZoom, anchorRatio) {
+    const duration = getMediaDuration();
+    const clampedZoom = Math.max(1, Math.min(20, Math.round(newZoom * 2) / 2));
+    if (duration <= 0) {
+      waveformZoom = clampedZoom;
+      waveformViewStart = 0;
+      updateZoomUI();
+      return;
+    }
+
+    const prev = getVisibleRange();
+    // anchorRatio가 지정되면 해당 마우스 위치(0..1)의 시간을 고정, 없으면 현재 재생 위치 기준
+    let ratio = typeof anchorRatio === 'number' ? Math.max(0, Math.min(1, anchorRatio)) : null;
+    let anchorTime;
+    if (ratio !== null) {
+      anchorTime = prev.start + ratio * prev.span;
+    } else {
+      anchorTime = Number.isFinite(video.currentTime) ? video.currentTime : prev.start + prev.span / 2;
+      if (anchorTime >= prev.start && anchorTime <= prev.end && prev.span > 0) {
+        ratio = (anchorTime - prev.start) / prev.span;
+      } else {
+        ratio = 0.5;
+      }
+    }
+
+    waveformZoom = clampedZoom;
+    const nextSpan = duration / waveformZoom;
+    const maxStart = Math.max(0, duration - nextSpan);
+    waveformViewStart = Math.max(0, Math.min(maxStart, anchorTime - ratio * nextSpan));
+
+    updateZoomUI();
+    drawWaveform();
+  }
+
+  function ensureTimeVisible(timeSec, forceCenter) {
+    const duration = getMediaDuration();
+    if (duration <= 0 || waveformZoom <= 1) return;
+    const { start, end, span } = getVisibleRange();
+    const maxStart = Math.max(0, duration - span);
+
+    if (forceCenter) {
+      waveformViewStart = Math.max(0, Math.min(maxStart, timeSec - span * 0.5));
+      updateZoomUI();
+      return;
+    }
+
+    if (timeSec < start + span * 0.05 || timeSec > end - span * 0.12) {
+      waveformViewStart = Math.max(0, Math.min(maxStart, timeSec - span * 0.2));
+      updateZoomUI();
+    }
+  }
+
   function drawWaveform() {
     const rect = waveformWrap.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
@@ -1422,6 +1556,9 @@
     const dpr = window.devicePixelRatio || 1;
     const width = Math.floor(rect.width);
     const height = Math.floor(rect.height);
+    const rulerH = 18;
+    const bodyTop = rulerH;
+    const bodyH = Math.max(10, height - rulerH);
 
     if (waveformCanvas.width !== width * dpr || waveformCanvas.height !== height * dpr) {
       waveformCanvas.width = width * dpr;
@@ -1435,93 +1572,231 @@
     ctx.fillStyle = '#0b0f14';
     ctx.fillRect(0, 0, width, height);
 
-    const duration = video.duration || analyzer.duration || 0;
-
-    // Center line
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    // Top Ruler Background
+    ctx.fillStyle = '#111720';
+    ctx.fillRect(0, 0, width, rulerH);
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, height / 2);
-    ctx.lineTo(width, height / 2);
+    ctx.moveTo(0, rulerH + 0.5);
+    ctx.lineTo(width, rulerH + 0.5);
+    ctx.stroke();
+
+    const duration = getMediaDuration();
+
+    // Center line
+    const midY = bodyTop + bodyH / 2;
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.beginPath();
+    ctx.moveTo(0, midY);
+    ctx.lineTo(width, midY);
     ctx.stroke();
 
     if (duration <= 0) return;
 
+    const { start: viewStart, end: viewEnd, span: viewSpan } = getVisibleRange();
+    const timeToX = (t) => ((t - viewStart) / viewSpan) * width;
+
+    // 0. Time Ruler Ticks
+    const pxPerSec = width / viewSpan;
+    const tickCandidates = [0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+    const tickStep = tickCandidates.find((s) => s * pxPerSec >= 72) || 600;
+    const firstTick = Math.ceil(viewStart / tickStep) * tickStep;
+
+    ctx.fillStyle = '#7f8ea3';
+    ctx.font = '10px "JetBrains Mono", Consolas, monospace';
+    ctx.textBaseline = 'middle';
+    for (let t = firstTick; t <= viewEnd + 1e-6; t += tickStep) {
+      const x = Math.round(timeToX(t)) + 0.5;
+      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+      ctx.beginPath();
+      ctx.moveTo(x, rulerH - 5);
+      ctx.lineTo(x, rulerH);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+      ctx.beginPath();
+      ctx.moveTo(x, bodyTop);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+
+      if (x < width - 38) {
+        ctx.fillText(formatRulerTime(t), x + 3, rulerH / 2);
+      }
+    }
+
     // 1. Speech segments overlay (Blue bands; brighter + top bar when selected)
     for (const seg of speechSegments) {
-      const x1 = (seg.start / duration) * width;
-      const x2 = (seg.end / duration) * width;
+      if (seg.end < viewStart || seg.start > viewEnd) continue;
+      const x1 = Math.max(0, timeToX(seg.start));
+      const x2 = Math.min(width, timeToX(seg.end));
       const w = Math.max(2, x2 - x1);
       const isSelected = selectedSpeechIds.has(seg.id);
       ctx.fillStyle = isSelected ? 'rgba(56, 189, 248, 0.42)' : 'rgba(56, 189, 248, 0.22)';
-      ctx.fillRect(x1, 0, w, height);
+      ctx.fillRect(x1, bodyTop, w, bodyH);
       if (isSelected) {
         ctx.fillStyle = '#38bdf8';
-        ctx.fillRect(x1, 0, w, 4);
+        ctx.fillRect(x1, bodyTop, w, 4);
       }
     }
 
     // 2. Recorded segments overlay (Green bottom bar + subtle tint; brighter when selected)
     for (const rec of records) {
-      const x1 = (rec.start / duration) * width;
-      const x2 = (rec.end / duration) * width;
+      if (rec.end < viewStart || rec.start > viewEnd) continue;
+      const x1 = Math.max(0, timeToX(rec.start));
+      const x2 = Math.min(width, timeToX(rec.end));
       const w = Math.max(2, x2 - x1);
       const isSelected = selectedRecordIds.has(rec.id);
       ctx.fillStyle = isSelected ? 'rgba(52, 211, 153, 0.36)' : 'rgba(52, 211, 153, 0.16)';
-      ctx.fillRect(x1, 0, w, height);
+      ctx.fillRect(x1, bodyTop, w, bodyH);
       ctx.fillStyle = '#34d399';
       ctx.fillRect(x1, height - (isSelected ? 7 : 5), w, isSelected ? 7 : 5);
     }
 
     // 3. Active live recording range (Amber tint while playing)
     if (!video.paused && playStartTime !== null && !activeSegmentPlayback) {
-      const x1 = (playStartTime / duration) * width;
-      const x2 = (video.currentTime / duration) * width;
-      ctx.fillStyle = 'rgba(251, 191, 36, 0.24)';
-      ctx.fillRect(Math.min(x1, x2), 0, Math.abs(x2 - x1), height);
+      const sT = Math.min(playStartTime, video.currentTime);
+      const eT = Math.max(playStartTime, video.currentTime);
+      if (eT >= viewStart && sT <= viewEnd) {
+        const x1 = Math.max(0, timeToX(sT));
+        const x2 = Math.min(width, timeToX(eT));
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.24)';
+        ctx.fillRect(x1, bodyTop, Math.max(2, x2 - x1), bodyH);
+      }
     }
 
-    // 4. Audio waveform bars
+    // 4. Audio waveform bars (visible slice only, pixel-accurate peak aggregation)
     const peaks = analyzer.waveformPeaks;
     if (peaks && peaks.length > 0) {
-      const midY = height / 2;
-      const maxBarH = height * 0.42;
-      const step = width / peaks.length;
+      const maxBarH = bodyH * 0.44;
+      const totalBins = peaks.length;
+      const startBinF = (viewStart / duration) * totalBins;
+      const endBinF = (viewEnd / duration) * totalBins;
+      const binsPerPixel = (endBinF - startBinF) / width;
 
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
-      for (let i = 0; i < peaks.length; i++) {
-        const barH = Math.max(1, peaks[i] * maxBarH);
-        const x = i * step;
-        ctx.fillRect(x, midY - barH, Math.max(1, step - 0.5), barH * 2);
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+      if (binsPerPixel >= 1) {
+        for (let px = 0; px < width; px += 2) {
+          const b0 = Math.max(0, Math.floor(startBinF + px * binsPerPixel));
+          const b1 = Math.min(totalBins - 1, Math.ceil(startBinF + (px + 2) * binsPerPixel));
+          let peak = 0;
+          for (let b = b0; b <= b1; b++) {
+            if (peaks[b] > peak) peak = peaks[b];
+          }
+          const barH = Math.max(1, peak * maxBarH);
+          ctx.fillRect(px, midY - barH, 1.5, barH * 2);
+        }
+      } else {
+        const firstBin = Math.max(0, Math.floor(startBinF));
+        const lastBin = Math.min(totalBins - 1, Math.ceil(endBinF));
+        const binPxW = width / Math.max(1, endBinF - startBinF);
+        for (let b = firstBin; b <= lastBin; b++) {
+          const x = (b - startBinF) * binPxW;
+          const barH = Math.max(1, peaks[b] * maxBarH);
+          ctx.fillRect(x, midY - barH, Math.max(1.5, binPxW - 0.5), barH * 2);
+        }
       }
     }
 
     // 5. Playhead cursor
-    const playheadX = Math.max(0, Math.min(width, (video.currentTime / duration) * width));
-    ctx.strokeStyle = '#f8fafc';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(playheadX, 0);
-    ctx.lineTo(playheadX, height);
-    ctx.stroke();
+    if (video.currentTime >= viewStart && video.currentTime <= viewEnd) {
+      const playheadX = Math.max(0, Math.min(width, timeToX(video.currentTime)));
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(playheadX, 0);
+      ctx.lineTo(playheadX, height);
+      ctx.stroke();
+    }
   }
 
-  // Waveform click to seek + hover tooltip
+  // Waveform Wheel Zoom (cursor-anchored) & Horizontal Pan
+  waveformWrap.addEventListener('wheel', (e) => {
+    const duration = getMediaDuration();
+    if (duration <= 0) return;
+    e.preventDefault();
+
+    const rect = waveformWrap.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+
+    // Shift + 휠 또는 트랙패드 좌우 스크롤: 좌우 이동
+    if (e.shiftKey || (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 0)) {
+      if (waveformZoom <= 1) return;
+      const { span } = getVisibleRange();
+      const delta = e.shiftKey ? e.deltaY : e.deltaX;
+      const shiftSec = (delta / rect.width) * span * 0.8;
+      const maxStart = Math.max(0, duration - span);
+      waveformViewStart = Math.max(0, Math.min(maxStart, waveformViewStart + shiftSec));
+      updateZoomUI();
+      drawWaveform();
+      return;
+    }
+
+    // 일반 세로 휠: 커서 위치 기준 확대/축소
+    const factor = e.deltaY < 0 ? 1.25 : 0.8;
+    const stepNext = e.deltaY < 0
+      ? Math.max(waveformZoom + 0.5, waveformZoom * factor)
+      : Math.min(waveformZoom - 0.5, waveformZoom * factor);
+    setWaveformZoom(stepNext, ratio);
+  }, { passive: false });
+
+  // Waveform Drag to Pan (when zoomed) + Click to Seek
+  waveformWrap.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !isVideoLoaded || getMediaDuration() <= 0) return;
+    isDraggingWaveform = true;
+    dragDidMove = false;
+    dragStartX = e.clientX;
+    dragStartViewStart = waveformViewStart;
+    if (waveformZoom > 1) {
+      waveformWrap.classList.add('dragging');
+    }
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!isDraggingWaveform) return;
+    const dx = e.clientX - dragStartX;
+    if (Math.abs(dx) > 4) {
+      dragDidMove = true;
+    }
+    if (waveformZoom > 1 && dragDidMove) {
+      const duration = getMediaDuration();
+      const rect = waveformWrap.getBoundingClientRect();
+      const span = duration / waveformZoom;
+      const maxStart = Math.max(0, duration - span);
+      const dt = (-dx / rect.width) * span;
+      waveformViewStart = Math.max(0, Math.min(maxStart, dragStartViewStart + dt));
+      updateZoomUI();
+      drawWaveform();
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!isDraggingWaveform) return;
+    isDraggingWaveform = false;
+    waveformWrap.classList.remove('dragging');
+  });
+
   waveformWrap.addEventListener('click', (e) => {
+    if (dragDidMove) {
+      dragDidMove = false;
+      return;
+    }
     if (!isVideoLoaded || !video.duration) return;
     const rect = waveformWrap.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    video.currentTime = ratio * video.duration;
+    const { start, span } = getVisibleRange();
+    video.currentTime = Math.max(0, Math.min(video.duration, start + ratio * span));
     currentTimeDisplay.textContent = formatTime(video.currentTime);
     drawWaveform();
   });
 
   waveformWrap.addEventListener('mousemove', (e) => {
-    const duration = video.duration || analyzer.duration || 0;
+    const duration = getMediaDuration();
     if (duration <= 0) return;
     const rect = waveformWrap.getBoundingClientRect();
     const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-    const t = (x / rect.width) * duration;
+    const { start, span } = getVisibleRange();
+    const t = start + (x / rect.width) * span;
     waveformTooltip.textContent = formatTime(t);
     waveformTooltip.style.left = `${Math.max(36, Math.min(rect.width - 36, x))}px`;
     waveformTooltip.classList.remove('hidden');
@@ -1529,6 +1804,34 @@
 
   waveformWrap.addEventListener('mouseleave', () => {
     waveformTooltip.classList.add('hidden');
+  });
+
+  // Zoom Control Listeners
+  zoomSlider.addEventListener('input', () => {
+    setWaveformZoom(Number(zoomSlider.value));
+  });
+
+  zoomInBtn.addEventListener('click', () => {
+    setWaveformZoom(waveformZoom < 2 ? waveformZoom + 0.5 : waveformZoom * 1.4);
+  });
+
+  zoomOutBtn.addEventListener('click', () => {
+    setWaveformZoom(waveformZoom <= 2 ? waveformZoom - 0.5 : waveformZoom / 1.4);
+  });
+
+  zoomResetBtn.addEventListener('click', () => {
+    resetWaveformZoom();
+    drawWaveform();
+  });
+
+  waveformScrollSlider.addEventListener('input', () => {
+    const duration = getMediaDuration();
+    if (duration <= 0 || waveformZoom <= 1) return;
+    const span = duration / waveformZoom;
+    const maxStart = Math.max(0, duration - span);
+    waveformViewStart = (Number(waveformScrollSlider.value) / 1000) * maxStart;
+    updateZoomUI();
+    drawWaveform();
   });
 
   window.addEventListener('resize', drawWaveform);
@@ -1632,6 +1935,7 @@
     activeSegmentPlayback = null;
 
     hideSegmentPlayBadge();
+    resetWaveformZoom();
     setPlayerControlsEnabled(false);
     setAnalysisControlsEnabled(false);
     updatePlayButtonUI(false);
