@@ -19,6 +19,12 @@
       </div>
 
       <div class="header-actions">
+        <span class="save-status-badge hidden" id="saveStatusBadge" title="편집 내용이 브라우저에 자동 저장됩니다">자동 저장됨</span>
+        <button id="saveProjectBtn" class="header-btn" disabled title="기록과 대사 편집 내용을 JSON 프로젝트 파일로 저장">프로젝트 저장</button>
+        <label class="header-btn" for="projectFileInput" title="저장해 둔 JSON 프로젝트 파일 불러오기">
+          <span>불러오기</span>
+          <input type="file" id="projectFileInput" accept=".json,application/json" hidden />
+        </label>
         <label class="file-btn" for="videoFileInput">
           <span>동영상 파일 열기</span>
           <input type="file" id="videoFileInput" accept="video/*,audio/*" hidden />
@@ -230,7 +236,8 @@
               <div class="panel-summary" id="speechSummary">분석된 대사 0개 · 총 발화 0.00초</div>
               <div class="toolbar-actions">
                 <button id="importAllSpeechBtn" class="mini-btn accent" disabled title="분석된 대사 구간을 모두 기록 목록으로 복사">전체 기록으로 복사</button>
-                <button id="exportSpeechSrtBtn" class="mini-btn" disabled title="분석된 대사 구간을 SRT로 저장">SRT</button>
+                <button id="exportSpeechCsvBtn" class="mini-btn" disabled title="편집한 대사 구간을 CSV로 저장">CSV</button>
+                <button id="exportSpeechSrtBtn" class="mini-btn" disabled title="편집한 대사 구간을 SRT로 저장">SRT</button>
               </div>
             </div>
 

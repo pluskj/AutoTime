@@ -7,6 +7,9 @@
   // DOM Elements
   const video = document.getElementById('videoPlayer');
   const videoFileInput = document.getElementById('videoFileInput');
+  const saveProjectBtn = document.getElementById('saveProjectBtn');
+  const projectFileInput = document.getElementById('projectFileInput');
+  const saveStatusBadge = document.getElementById('saveStatusBadge');
   const dropZone = document.getElementById('dropZone');
   const emptyOverlay = document.getElementById('emptyOverlay');
   const fileMeta = document.getElementById('fileMeta');
@@ -73,6 +76,7 @@
   const undoRecordsBtn = document.getElementById('undoRecordsBtn');
 
   const importAllSpeechBtn = document.getElementById('importAllSpeechBtn');
+  const exportSpeechCsvBtn = document.getElementById('exportSpeechCsvBtn');
   const exportSpeechSrtBtn = document.getElementById('exportSpeechSrtBtn');
   const selectAllSpeechCheckbox = document.getElementById('selectAllSpeechCheckbox');
   const selectedSpeechCount = document.getElementById('selectedSpeechCount');
@@ -102,6 +106,9 @@
   let nextRecordId = 1;
   let rafId = null;
   let toastTimer = null;
+  let autoSaveTimer = null;
+  let loadedProjectBeforeVideo = false; // 동영상을 열기 전에 JSON 프로젝트를 먼저 불러온 경우 보존
+  let importedProjectMeta = null; // { videoName }
 
   /* =========================================================
    * Formatting Utilities
@@ -180,6 +187,162 @@
   }
 
   /* =========================================================
+   * Project Persistence (Auto-Save to localStorage + JSON Save/Load)
+   * ========================================================= */
+  const STORAGE_PREFIX = 'autotime_project_v1::';
+
+  function getStorageKey(file) {
+    if (!file) return null;
+    return `${STORAGE_PREFIX}${file.name}::${file.size}`;
+  }
+
+  function buildProjectData() {
+    return {
+      app: 'AutoTime',
+      version: 1,
+      savedAt: new Date().toISOString(),
+      videoName: currentFile ? currentFile.name : (importedProjectMeta ? importedProjectMeta.videoName : ''),
+      videoSize: currentFile ? currentFile.size : 0,
+      videoDuration: Number((video.duration || analyzer.duration || 0).toFixed(3)),
+      analysisSettings: {
+        thresholdDb: Number(thresholdSlider.value),
+        minSpeechSec: Number(minSpeechSlider.value),
+        minSilenceSec: Number(minSilenceSlider.value)
+      },
+      nextRecordId,
+      records: records.map((r) => ({
+        id: r.id,
+        start: r.start,
+        end: r.end,
+        duration: r.duration,
+        note: r.note || ''
+      })),
+      speechSegments: speechSegments.map((s) => ({
+        id: s.id,
+        start: s.start,
+        end: s.end,
+        duration: s.duration
+      }))
+    };
+  }
+
+  function updateSaveProjectButtonState() {
+    const canSave = Boolean(currentFile) || records.length > 0 || speechSegments.length > 0;
+    saveProjectBtn.disabled = !canSave;
+  }
+
+  function showSaveBadge(text) {
+    saveStatusBadge.textContent = text;
+    saveStatusBadge.classList.remove('hidden');
+  }
+
+  function saveProjectToLocalStorage() {
+    updateSaveProjectButtonState();
+    const key = getStorageKey(currentFile);
+    if (!key) return;
+    try {
+      const payload = buildProjectData();
+      window.localStorage.setItem(key, JSON.stringify(payload));
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      showSaveBadge(`자동 저장됨 ${hh}:${mm}`);
+    } catch (err) {
+      console.warn('localStorage auto-save failed:', err);
+    }
+  }
+
+  function scheduleAutoSave() {
+    updateSaveProjectButtonState();
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(saveProjectToLocalStorage, 250);
+  }
+
+  function readProjectFromLocalStorage(file) {
+    const key = getStorageKey(file);
+    if (!key) return null;
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || (!Array.isArray(parsed.records) && !Array.isArray(parsed.speechSegments))) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function applyProjectData(data) {
+    if (!data || typeof data !== 'object') return false;
+
+    const restoredRecords = Array.isArray(data.records)
+      ? data.records
+          .filter((r) => Number.isFinite(Number(r.start)) && Number.isFinite(Number(r.end)) && Number(r.end) > Number(r.start))
+          .map((r, idx) => {
+            const start = Number(Number(r.start).toFixed(3));
+            const end = Number(Number(r.end).toFixed(3));
+            return {
+              id: Number.isFinite(Number(r.id)) ? Number(r.id) : idx + 1,
+              start,
+              end,
+              duration: Number((end - start).toFixed(3)),
+              note: String(r.note || '')
+            };
+          })
+      : [];
+
+    const restoredSpeech = Array.isArray(data.speechSegments)
+      ? data.speechSegments
+          .filter((s) => Number.isFinite(Number(s.start)) && Number.isFinite(Number(s.end)) && Number(s.end) > Number(s.start))
+          .map((s, idx) => {
+            const start = Number(Number(s.start).toFixed(3));
+            const end = Number(Number(s.end).toFixed(3));
+            return {
+              id: idx + 1,
+              start,
+              end,
+              duration: Number((end - start).toFixed(3))
+            };
+          })
+      : [];
+
+    records = restoredRecords;
+    speechSegments = restoredSpeech;
+    normalizeSpeechSegments();
+
+    const maxRecId = records.reduce((m, r) => Math.max(m, r.id), 0);
+    nextRecordId = Math.max(maxRecId + 1, Number(data.nextRecordId) || 1);
+
+    if (data.analysisSettings) {
+      if (Number.isFinite(Number(data.analysisSettings.thresholdDb))) {
+        thresholdSlider.value = Number(data.analysisSettings.thresholdDb);
+      }
+      if (Number.isFinite(Number(data.analysisSettings.minSpeechSec))) {
+        minSpeechSlider.value = Number(data.analysisSettings.minSpeechSec);
+      }
+      if (Number.isFinite(Number(data.analysisSettings.minSilenceSec))) {
+        minSilenceSlider.value = Number(data.analysisSettings.minSilenceSec);
+      }
+      updateSliderLabels();
+    }
+
+    selectedRecordIds.clear();
+    editingRecordId = null;
+    recordsUndoStack = [];
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
+    speechUndoStack = [];
+
+    renderRecords();
+    renderSpeechSegments();
+    drawWaveform();
+    updateSaveProjectButtonState();
+    return true;
+  }
+
+  /* =========================================================
    * File Loading & Audio Analysis
    * ========================================================= */
   function handleFileSelected(file) {
@@ -194,16 +357,6 @@
     video.src = currentObjectUrl;
     video.load();
 
-    // Reset state for new video
-    records = [];
-    selectedRecordIds.clear();
-    editingRecordId = null;
-    recordsUndoStack = [];
-    speechSegments = [];
-    selectedSpeechIds.clear();
-    editingSpeechId = null;
-    speechUndoStack = [];
-    nextRecordId = 1;
     playStartTime = null;
     activeSegmentPlayback = null;
     hideSegmentPlayBadge();
@@ -213,16 +366,53 @@
     fileMeta.title = file.name;
 
     resetLiveTimer();
-    renderRecords();
-    renderSpeechSegments();
 
-    // Start offline audio analysis in parallel
-    runAudioAnalysis(file);
+    // 1) 동영상을 열기 전에 사용자가 JSON 프로젝트를 먼저 불러왔다면 그 내용을 유지
+    let preserveSpeechOnAnalyze = false;
+    if (loadedProjectBeforeVideo) {
+      loadedProjectBeforeVideo = false;
+      preserveSpeechOnAnalyze = speechSegments.length > 0;
+      renderRecords();
+      renderSpeechSegments();
+      saveProjectToLocalStorage();
+      showToast('불러온 프로젝트와 동영상을 연결했습니다.');
+    } else {
+      // 2) 브라우저에 이 동영상의 이전 자동 저장 내역이 있는지 확인
+      const saved = readProjectFromLocalStorage(file);
+      if (saved && (saved.records.length > 0 || saved.speechSegments.length > 0)) {
+        applyProjectData(saved);
+        preserveSpeechOnAnalyze = saved.speechSegments.length > 0;
+        showSaveBadge('이전 작업 복원됨');
+        showToast(`이전 편집 내용(기록 ${records.length}개 · 대사 ${speechSegments.length}개)을 자동으로 불러왔습니다.`);
+      } else {
+        // 새 동영상 초기화
+        records = [];
+        selectedRecordIds.clear();
+        editingRecordId = null;
+        recordsUndoStack = [];
+        speechSegments = [];
+        selectedSpeechIds.clear();
+        editingSpeechId = null;
+        speechUndoStack = [];
+        nextRecordId = 1;
+        saveStatusBadge.classList.add('hidden');
+        renderRecords();
+        renderSpeechSegments();
+      }
+    }
+
+    updateSaveProjectButtonState();
+
+    // Start offline audio analysis in parallel (if saved speech exists, keep edited speech & only decode waveform)
+    runAudioAnalysis(file, { preserveExistingSpeech: preserveSpeechOnAnalyze });
   }
 
-  async function runAudioAnalysis(file) {
+  async function runAudioAnalysis(file, options) {
     if (!file) return;
-    analysisStatus.textContent = '음성 트랙 분석 준비 중...';
+    const preserveExistingSpeech = Boolean(options && options.preserveExistingSpeech);
+    analysisStatus.textContent = preserveExistingSpeech
+      ? '오디오 파형 불러오는 중 (저장된 대사 편집 유지)...'
+      : '음성 트랙 분석 준비 중...';
     setAnalysisControlsEnabled(false);
 
     try {
@@ -230,15 +420,20 @@
         analysisStatus.textContent = msg;
       });
 
-      // 추천 임계값 자동 설정
-      thresholdSlider.value = result.suggestedThresholdDb;
-      updateSliderLabels();
-
       setAnalysisControlsEnabled(true);
-      recomputeSpeechSegments();
 
-      analysisStatus.textContent = `음성 분석 완료 · 대사 ${speechSegments.length}개 검출됨`;
-      showToast(`음성 분석 완료: 대사 구간 ${speechSegments.length}개를 찾았습니다.`);
+      if (preserveExistingSpeech) {
+        analysisStatus.textContent = `저장된 대사 ${speechSegments.length}개 유지됨 (파형 로드 완료)`;
+        drawWaveform();
+      } else {
+        // 추천 임계값 자동 설정
+        thresholdSlider.value = result.suggestedThresholdDb;
+        updateSliderLabels();
+
+        recomputeSpeechSegments();
+        analysisStatus.textContent = `음성 분석 완료 · 대사 ${speechSegments.length}개 검출됨`;
+        showToast(`음성 분석 완료: 대사 구간 ${speechSegments.length}개를 찾았습니다.`);
+      }
     } catch (err) {
       console.error('Audio analysis failed:', err);
       analysisStatus.textContent = '음성 자동 분석 불가 (오디오 트랙 없음 또는 미지원 코덱) — 수동 재생·정지 기록은 정상 작동합니다.';
@@ -268,6 +463,7 @@
     analysisStatus.textContent = `음성 분석 완료 · 대사 ${speechSegments.length}개 검출됨`;
     renderSpeechSegments();
     drawWaveform();
+    scheduleAutoSave();
   }
 
   function setAnalysisControlsEnabled(enabled) {
@@ -505,6 +701,7 @@
     records.unshift(rec); // 최신 기록이 맨 위에 표시
     renderRecords();
     drawWaveform();
+    scheduleAutoSave();
     return rec;
   }
 
@@ -568,6 +765,7 @@
     editingRecordId = null;
     renderRecords();
     drawWaveform();
+    scheduleAutoSave();
     showToast(`${selected.length}개 기록 구간을 1개로 합쳤습니다.`);
   }
 
@@ -580,6 +778,7 @@
     editingRecordId = null;
     renderRecords();
     drawWaveform();
+    scheduleAutoSave();
     showToast(`선택한 기록 ${count}개를 삭제했습니다.`);
   }
 
@@ -607,6 +806,7 @@
     editingRecordId = null;
     renderRecords();
     drawWaveform();
+    scheduleAutoSave();
     showToast('기록 구간 시간을 수정했습니다.');
     return true;
   }
@@ -639,6 +839,7 @@
     selectedRecordIds.clear();
     renderRecords();
     drawWaveform();
+    scheduleAutoSave();
     showToast(`${formatTime(cutFixed)} 지점에서 기록을 2개로 분할했습니다.`);
   }
 
@@ -651,6 +852,7 @@
     editingRecordId = null;
     renderRecords();
     drawWaveform();
+    scheduleAutoSave();
     showToast('직전 기록 편집을 되돌렸습니다.');
   }
 
@@ -718,6 +920,7 @@
       const noteInput = item.querySelector('.segment-note');
       noteInput.addEventListener('input', (e) => {
         rec.note = e.target.value;
+        scheduleAutoSave();
       });
       // 메모 입력 시 스페이스바가 비디오를 제어하지 않도록 전파 차단
       noteInput.addEventListener('keydown', (e) => e.stopPropagation());
@@ -738,6 +941,7 @@
         if (editingRecordId === rec.id) editingRecordId = null;
         renderRecords();
         drawWaveform();
+        scheduleAutoSave();
       });
 
       if (isEditing) {
@@ -907,6 +1111,7 @@
     analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
     renderSpeechSegments();
     drawWaveform();
+    scheduleAutoSave();
     showToast(`${selected.length}개 대사 구간을 1개로 합쳤습니다.`);
   }
 
@@ -922,6 +1127,7 @@
     analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
     renderSpeechSegments();
     drawWaveform();
+    scheduleAutoSave();
     showToast(`선택한 대사 ${count}개를 삭제했습니다.`);
   }
 
@@ -935,6 +1141,7 @@
     analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
     renderSpeechSegments();
     drawWaveform();
+    scheduleAutoSave();
   }
 
   function saveSpeechSegmentTime(segId, newStart, newEnd) {
@@ -963,6 +1170,7 @@
     analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
     renderSpeechSegments();
     drawWaveform();
+    scheduleAutoSave();
     showToast('대사 구간 시간을 수정했습니다.');
     return true;
   }
@@ -992,6 +1200,7 @@
     analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
     renderSpeechSegments();
     drawWaveform();
+    scheduleAutoSave();
     showToast(`${formatTime(cut)} 지점에서 대사를 2개로 분할했습니다.`);
   }
 
@@ -1004,6 +1213,7 @@
     analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개`;
     renderSpeechSegments();
     drawWaveform();
+    scheduleAutoSave();
     showToast('직전 대사 편집을 되돌렸습니다.');
   }
 
@@ -1014,6 +1224,7 @@
 
     const hasItems = speechSegments.length > 0;
     importAllSpeechBtn.disabled = !hasItems;
+    exportSpeechCsvBtn.disabled = !hasItems;
     exportSpeechSrtBtn.disabled = !hasItems;
     updateSpeechEditToolbar();
 
@@ -1364,6 +1575,58 @@
     exportAsSrt(speechSegments, 'speech');
   });
 
+  exportSpeechCsvBtn.addEventListener('click', () => {
+    const header = '번호,시작시간,종료시간,시작(초),종료(초),길이(초)\n';
+    const rows = speechSegments.map((s, i) =>
+      `${i + 1},${formatTime(s.start)},${formatTime(s.end)},${s.start.toFixed(3)},${s.end.toFixed(3)},${s.duration.toFixed(3)}`
+    );
+    downloadFile(`${getBaseFilename()}_speech.csv`, '\uFEFF' + header + rows.join('\n'), 'text/csv;charset=utf-8');
+    showToast('음성 대사 CSV 파일을 다운로드했습니다.');
+  });
+
+  // Project Save / Load (.json)
+  saveProjectBtn.addEventListener('click', () => {
+    const data = buildProjectData();
+    const json = JSON.stringify(data, null, 2);
+    downloadFile(`${getBaseFilename()}_autotime.json`, json, 'application/json;charset=utf-8');
+    saveProjectToLocalStorage();
+    showToast('프로젝트 파일(.json)로 저장했습니다.');
+  });
+
+  projectFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      if (!data || (!Array.isArray(data.records) && !Array.isArray(data.speechSegments))) {
+        showToast('올바른 AutoTime 프로젝트(.json) 파일이 아닙니다.');
+        return;
+      }
+
+      importedProjectMeta = { videoName: data.videoName || '' };
+      applyProjectData(data);
+
+      if (currentFile) {
+        loadedProjectBeforeVideo = false;
+        saveProjectToLocalStorage();
+        analysisStatus.textContent = `프로젝트 불러옴 · 대사 ${speechSegments.length}개`;
+        showToast(`프로젝트를 불러왔습니다. (기록 ${records.length}개 · 대사 ${speechSegments.length}개)`);
+      } else {
+        loadedProjectBeforeVideo = true;
+        const hintName = data.videoName ? ` (${data.videoName})` : '';
+        fileMeta.textContent = `프로젝트 로드됨${hintName} — 동영상을 열어 이어서 작업하세요`;
+        analysisStatus.textContent = `프로젝트 불러옴 · 대사 ${speechSegments.length}개`;
+        showToast(`프로젝트를 불러왔습니다. 해당 동영상${hintName}을 열면 바로 이어서 작업할 수 있습니다.`);
+      }
+    } catch (err) {
+      console.error('Project import failed:', err);
+      showToast('프로젝트 파일을 읽는 중 오류가 발생했습니다.');
+    }
+  });
+
   copyRecordsBtn.addEventListener('click', async () => {
     const ordered = [...records].reverse();
     const lines = ordered.map((r, i) =>
@@ -1386,6 +1649,7 @@
     nextRecordId = 1;
     renderRecords();
     drawWaveform();
+    scheduleAutoSave();
     showToast('기록 목록을 비웠습니다.');
   });
 
@@ -1453,7 +1717,7 @@
   });
 
   reanalyzeBtn.addEventListener('click', () => {
-    if (currentFile) runAudioAnalysis(currentFile);
+    if (currentFile) runAudioAnalysis(currentFile, { preserveExistingSpeech: false });
   });
 
   // Tabs
