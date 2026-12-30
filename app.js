@@ -521,6 +521,7 @@
     setPlayerControlsEnabled(true);
     totalDurationDisplay.textContent = formatTime(video.duration);
     currentTimeDisplay.textContent = formatTime(0);
+    updateZoomUI();
     drawWaveform();
   });
 
@@ -1482,12 +1483,15 @@
     if (waveformZoom > 1 && duration > 0) {
       const { start, end, span } = getVisibleRange();
       const maxStart = Math.max(0.001, duration - span);
-      waveformScrollRow.classList.remove('hidden');
+      waveformScrollSlider.disabled = false;
       waveformScrollSlider.value = String(Math.round((start / maxStart) * 1000));
       viewRangeStart.textContent = formatRulerTime(start);
       viewRangeEnd.textContent = formatRulerTime(end);
     } else {
-      waveformScrollRow.classList.add('hidden');
+      waveformScrollSlider.disabled = true;
+      waveformScrollSlider.value = '0';
+      viewRangeStart.textContent = formatRulerTime(0);
+      viewRangeEnd.textContent = formatRulerTime(duration);
     }
   }
 
