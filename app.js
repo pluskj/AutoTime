@@ -241,7 +241,8 @@
         id: s.id,
         start: s.start,
         end: s.end,
-        duration: s.duration
+        duration: s.duration,
+        label: s.label || ''
       }))
     };
   }
@@ -323,7 +324,8 @@
               id: idx + 1,
               start,
               end,
-              duration: Number((end - start).toFixed(3))
+              duration: Number((end - start).toFixed(3)),
+              label: String(s.label || '')
             };
           })
       : [];
@@ -803,11 +805,14 @@
     records = remaining;
 
     selectedRecordIds.clear();
+    selectedRecordIds.add(mergedRec.id);
     editingRecordId = null;
     renderRecords();
     drawWaveform();
     scheduleAutoSave();
-    showToast(`${selected.length}개 기록 구간을 1개로 합쳤습니다.`);
+    const mergedEl = recordList.querySelector(`[data-record-id="${mergedRec.id}"]`);
+    if (mergedEl) mergedEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    showToast(`${selected.length}개 기록 구간을 #${mergedRec.id}로 합쳤습니다.`);
   }
 
   function deleteSelectedRecords() {
@@ -926,6 +931,7 @@
 
       const item = document.createElement('div');
       item.className = `segment-item record-item${isPlayingThis ? ' active-playing' : ''}${isSelected ? ' selected' : ''}`;
+      item.dataset.recordId = String(rec.id);
 
       item.innerHTML = `
         <div class="segment-top">
@@ -1102,7 +1108,9 @@
         id: idx + 1,
         start,
         end,
-        duration: Number((end - start).toFixed(3))
+        duration: Number((end - start).toFixed(3)),
+        label: String(s.label || ''),
+        _mergedMarker: Boolean(s._mergedMarker)
       };
     });
   }
@@ -1126,9 +1134,15 @@
     if (selectedSpeechIds.size < 2) return;
     pushSpeechUndo();
 
-    const selected = speechSegments.filter((s) => selectedSpeechIds.has(s.id));
+    const selected = speechSegments
+      .filter((s) => selectedSpeechIds.has(s.id))
+      .sort((a, b) => a.start - b.start);
     const minStart = Math.min(...selected.map((s) => s.start));
     const maxEnd = Math.max(...selected.map((s) => s.end));
+    const mergedLabel = selected
+      .map((s) => (s.label || '').trim())
+      .filter(Boolean)
+      .join(' / ');
 
     // 선택된 구간들과 합쳐진 범위 안에 완전히 포함된 구간을 하나로 통합
     const remaining = speechSegments.filter((s) => {
@@ -1141,19 +1155,37 @@
       id: 0,
       start: minStart,
       end: maxEnd,
-      duration: maxEnd - minStart
+      duration: maxEnd - minStart,
+      label: mergedLabel,
+      _mergedMarker: true
     });
 
     speechSegments = remaining;
     normalizeSpeechSegments();
+
+    // 합쳐진 대사를 자동으로 선택 상태로 유지하고 화면에 표시
+    const mergedSeg = speechSegments.find((s) => s._mergedMarker);
+    speechSegments.forEach((s) => { delete s._mergedMarker; });
+
     selectedSpeechIds.clear();
+    if (mergedSeg) {
+      selectedSpeechIds.add(mergedSeg.id);
+    }
     editingSpeechId = null;
 
     analysisStatus.textContent = `음성 분석 · 대사 ${speechSegments.length}개 (편집됨)`;
     renderSpeechSegments();
     drawWaveform();
     scheduleAutoSave();
-    showToast(`${selected.length}개 대사 구간을 1개로 합쳤습니다.`);
+
+    if (mergedSeg) {
+      const mergedEl = speechList.querySelector(`[data-speech-id="${mergedSeg.id}"]`);
+      if (mergedEl) mergedEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const displayName = mergedSeg.label ? `'${mergedSeg.label}' (대사 ${mergedSeg.id})` : `대사 ${mergedSeg.id}`;
+      showToast(`${selected.length}개 대사 구간을 ${displayName}(으)로 합쳤습니다.`);
+    } else {
+      showToast(`${selected.length}개 대사 구간을 1개로 합쳤습니다.`);
+    }
   }
 
   function deleteSelectedSpeechSegments() {
@@ -1232,7 +1264,8 @@
       id: 0,
       start: cut,
       end: origEnd,
-      duration: origEnd - cut
+      duration: origEnd - cut,
+      label: target.label ? `${target.label} (2)` : ''
     });
     normalizeSpeechSegments();
     selectedSpeechIds.clear();
@@ -1287,6 +1320,7 @@
 
       const item = document.createElement('div');
       item.className = `segment-item speech-item${isPlayingThis ? ' active-playing' : ''}${isSelected ? ' selected' : ''}`;
+      item.dataset.speechId = String(seg.id);
 
       item.innerHTML = `
         <div class="segment-top">
@@ -1300,7 +1334,7 @@
           <span class="segment-duration-pill mono">${formatSec(seg.duration)}</span>
         </div>
         <div class="segment-bottom">
-          <span class="muted" style="font-size:11px; flex:1;">${seg.start.toFixed(2)}s ~ ${seg.end.toFixed(2)}s</span>
+          <input type="text" class="segment-note speech-label-input" placeholder="대사 이름 입력 (기본: 대사 ${seg.id})" value="${escapeAttr(seg.label || '')}" />
           <button class="icon-btn play" title="이 대사 구간 재생">${isPlayingThis ? '⏸ 정지' : '▶ 재생'}</button>
           <button class="icon-btn edit" title="시작·종료 시간 수정">${isEditing ? '닫기' : '✎ 수정'}</button>
           <button class="icon-btn copy-to-rec" title="재생·정지 기록 목록에 추가">+ 기록</button>
@@ -1321,6 +1355,14 @@
         drawWaveform();
       });
 
+      // Dialogue Name input
+      const labelInput = item.querySelector('.speech-label-input');
+      labelInput.addEventListener('input', (e) => {
+        seg.label = e.target.value;
+        scheduleAutoSave();
+      });
+      labelInput.addEventListener('keydown', (e) => e.stopPropagation());
+
       item.querySelector('.icon-btn.play').addEventListener('click', () => {
         playSegment('speech', seg.id, seg.start, seg.end);
       });
@@ -1331,8 +1373,9 @@
       });
 
       item.querySelector('.icon-btn.copy-to-rec').addEventListener('click', () => {
-        addRecord(seg.start, seg.end, `음성 분석 대사 #${seg.id}`);
-        showToast(`대사 #${seg.id} 구간을 기록 목록에 추가했습니다.`);
+        const label = (seg.label || '').trim() || `음성 분석 대사 #${seg.id}`;
+        addRecord(seg.start, seg.end, label);
+        showToast(`'${label}' 구간을 기록 목록에 추가했습니다.`);
       });
 
       item.querySelector('.icon-btn.delete').addEventListener('click', () => {
@@ -1874,7 +1917,7 @@
 
   function exportAsSrt(list, suffix) {
     const srt = list.map((item, idx) => {
-      const text = item.note || `구간 ${idx + 1} (${formatSec(item.duration)})`;
+      const text = (item.label || item.note || '').trim() || `구간 ${idx + 1} (${formatSec(item.duration)})`;
       return `${idx + 1}\n${formatSrtTime(item.start)} --> ${formatSrtTime(item.end)}\n${text}\n`;
     }).join('\n');
     downloadFile(`${getBaseFilename()}_${suffix}.srt`, srt, 'text/plain;charset=utf-8');
@@ -1890,10 +1933,11 @@
   });
 
   exportSpeechCsvBtn.addEventListener('click', () => {
-    const header = '번호,시작시간,종료시간,시작(초),종료(초),길이(초)\n';
-    const rows = speechSegments.map((s, i) =>
-      `${i + 1},${formatTime(s.start)},${formatTime(s.end)},${s.start.toFixed(3)},${s.end.toFixed(3)},${s.duration.toFixed(3)}`
-    );
+    const header = '번호,대사이름,시작시간,종료시간,시작(초),종료(초),길이(초)\n';
+    const rows = speechSegments.map((s, i) => {
+      const nameEsc = `"${String(s.label || `대사 ${i + 1}`).replace(/"/g, '""')}"`;
+      return `${i + 1},${nameEsc},${formatTime(s.start)},${formatTime(s.end)},${s.start.toFixed(3)},${s.end.toFixed(3)},${s.duration.toFixed(3)}`;
+    });
     downloadFile(`${getBaseFilename()}_speech.csv`, '\uFEFF' + header + rows.join('\n'), 'text/csv;charset=utf-8');
     showToast('음성 대사 CSV 파일을 다운로드했습니다.');
   });
@@ -2035,7 +2079,8 @@
     if (speechSegments.length === 0) return;
     // 시간 순서대로 기록 목록에 추가
     speechSegments.forEach((seg) => {
-      addRecord(seg.start, seg.end, `음성 분석 대사 #${seg.id}`);
+      const label = (seg.label || '').trim() || `음성 분석 대사 #${seg.id}`;
+      addRecord(seg.start, seg.end, label);
     });
     switchTab('records');
     showToast(`분석된 대사 ${speechSegments.length}개를 기록 목록으로 복사했습니다.`);
