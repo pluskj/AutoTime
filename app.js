@@ -7,6 +7,7 @@
   // DOM Elements
   const video = document.getElementById('videoPlayer');
   const videoFileInput = document.getElementById('videoFileInput');
+  const newProjectBtn = document.getElementById('newProjectBtn');
   const saveProjectBtn = document.getElementById('saveProjectBtn');
   const projectFileInput = document.getElementById('projectFileInput');
   const saveStatusBadge = document.getElementById('saveStatusBadge');
@@ -347,6 +348,12 @@
    * ========================================================= */
   function handleFileSelected(file) {
     if (!file) return;
+
+    // 다른 동영상으로 전환하기 전에 현재 작업 내용을 즉시 자동 저장
+    if (currentFile && (records.length > 0 || speechSegments.length > 0)) {
+      clearTimeout(autoSaveTimer);
+      saveProjectToLocalStorage();
+    }
 
     if (currentObjectUrl) {
       URL.revokeObjectURL(currentObjectUrl);
@@ -1583,6 +1590,69 @@
     downloadFile(`${getBaseFilename()}_speech.csv`, '\uFEFF' + header + rows.join('\n'), 'text/csv;charset=utf-8');
     showToast('음성 대사 CSV 파일을 다운로드했습니다.');
   });
+
+  function resetWorkspaceForNewProject() {
+    if (currentFile || records.length > 0 || speechSegments.length > 0) {
+      const ok = window.confirm('현재 화면을 비우고 새 작업을 시작할까요?\n(현재 동영상의 편집 내용은 브라우저에 자동 저장되어 있습니다.)');
+      if (!ok) return;
+      if (currentFile) {
+        clearTimeout(autoSaveTimer);
+        saveProjectToLocalStorage();
+      }
+    }
+
+    video.pause();
+    stopAnimationLoop();
+    if (currentObjectUrl) {
+      URL.revokeObjectURL(currentObjectUrl);
+      currentObjectUrl = null;
+    }
+    video.removeAttribute('src');
+    video.load();
+
+    currentFile = null;
+    isVideoLoaded = false;
+    loadedProjectBeforeVideo = false;
+    importedProjectMeta = null;
+
+    analyzer.duration = 0;
+    analyzer.frameDb = null;
+    analyzer.waveformPeaks = null;
+
+    records = [];
+    selectedRecordIds.clear();
+    editingRecordId = null;
+    recordsUndoStack = [];
+    speechSegments = [];
+    selectedSpeechIds.clear();
+    editingSpeechId = null;
+    speechUndoStack = [];
+    nextRecordId = 1;
+    playStartTime = null;
+    activeSegmentPlayback = null;
+
+    hideSegmentPlayBadge();
+    setPlayerControlsEnabled(false);
+    setAnalysisControlsEnabled(false);
+    updatePlayButtonUI(false);
+
+    emptyOverlay.classList.remove('hidden');
+    fileMeta.textContent = '불러온 파일 없음';
+    fileMeta.title = '';
+    currentTimeDisplay.textContent = '00:00.000';
+    totalDurationDisplay.textContent = '00:00.000';
+    analysisStatus.textContent = '파일을 불러오면 음성을 분석합니다.';
+    saveStatusBadge.classList.add('hidden');
+
+    resetLiveTimer();
+    renderRecords();
+    renderSpeechSegments();
+    drawWaveform();
+    updateSaveProjectButtonState();
+    showToast('새 작업을 시작할 준비가 되었습니다.');
+  }
+
+  newProjectBtn.addEventListener('click', resetWorkspaceForNewProject);
 
   // Project Save / Load (.json)
   saveProjectBtn.addEventListener('click', () => {
